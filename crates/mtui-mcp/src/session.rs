@@ -572,6 +572,14 @@ pub struct JobView {
     pub(crate) elapsed_s: f64,
 }
 
+/// What [`HostsGroup::unlock_held`](mtui_hosts::HostsGroup::unlock_held)
+/// reports: `None` for a host whose release has not ended.
+type HeldOutcomes = BTreeMap<String, Option<LockOutcome>>;
+
+/// Ends a clause whose remedy is a plain `unlock`.
+const RESERVATION_CAVEAT: &str = "; `unlock` also removes a reservation or testing lock, without \
+                                  `-t` on every host";
+
 /// What the post-abort operation-lock release
 /// ([`McpSession::unlock_after_abort`]) actually achieved: disjoint buckets
 /// rather than a formatted string, so the reply can tell "released" from "left
@@ -595,19 +603,20 @@ pub(crate) struct AbortUnlock {
     /// Hosts whose release hit a real transport error (with the reason); the
     /// lock is still held there.
     failed: Vec<(String, String)>,
-    /// Templates the budget expired on, before or part-way through their host
-    /// fan-out. In the second case the dropped fan-out future took its partial
-    /// outcome map with it, so the whole template is reported unknown rather
-    /// than guessing which half succeeded.
-    unknown: Vec<String>,
+    /// The templates the budget expired on, each with its hosts whose release
+    /// was still open; without any for one the release had not reached.
+    unknown: Vec<(String, Vec<String>)>,
     /// The budget expired in the preamble, before the scope was even resolved:
     /// the pass never ran and no template can be named.
     stalled: bool,
     /// The budget expired on the **null sentinel's** unlock (hosts attached with
     /// no report loaded). Tracked separately from `unknown` because that bucket
     /// names registry RRIDs and its remedy points at `list_locks -T <rrid>` —
-    /// the sentinel has no RRID, so its remedy is a bare `list_locks`/`unlock`.
+    /// the sentinel has no RRID, so its remedy names none.
     null_group_unknown: bool,
+    /// The sentinel's hosts that were still open then; empty when its release
+    /// had not begun.
+    null_hosts_unknown: Vec<String>,
     /// Hosts an attach left out of their group with a lock possibly written.
     unattached: Vec<String>,
 }
@@ -615,22 +624,24 @@ pub(crate) struct AbortUnlock {
 impl AbortUnlock {
     /// Folds one template's
     /// [`HostsGroup::unlock_held`](mtui_hosts::HostsGroup::unlock_held) outcome
-    /// map into the buckets.
-    fn absorb(&mut self, outcomes: BTreeMap<String, LockOutcome>) {
+    /// map into the buckets, and returns the hosts whose release is still open.
+    fn absorb(&mut self, outcomes: HeldOutcomes) -> Vec<String> {
+        let mut open = Vec::new();
         for (host, outcome) in outcomes {
+            let Some(outcome) = outcome else {
+                open.push(host);
+                continue;
+            };
             match outcome {
                 LockOutcome::Released => self.unlocked.push(host),
                 LockOutcome::Contended(owner) => self.contended.push((host, owner)),
                 LockOutcome::Failed(reason) => self.failed.push((host, reason)),
-                // Unreachable: `unlock_held` takes no lock and leaves `Skipped`
-                // hosts out.
-                // Ignored rather than folded into a bucket (as the `unlock`
-                // command's own match does) — inventing a verdict for an
-                // impossible outcome is how a reply starts claiming things
-                // that did not happen.
+                // A reservation found in a file left is kept, and no more
+                // news than any other; a release acquires nothing.
                 LockOutcome::Acquired | LockOutcome::Skipped(_) => {}
             }
         }
+        open
     }
 
     /// The clause appended to the forced-cancel reply, or `None` when there was
@@ -653,7 +664,7 @@ impl AbortUnlock {
         for (host, reason) in &self.failed {
             parts.push(format!(
                 "unlock FAILED on {host} ({reason}); check with `list_locks` and retry \
-                 `unlock` once the host is reachable"
+                 `unlock -t <host>` once the host is reachable"
             ));
         }
         if !self.unattached.is_empty() {
@@ -664,34 +675,52 @@ impl AbortUnlock {
             ));
         }
         if !self.unknown.is_empty() {
+            let templates = self.unknown.iter().map(|(rrid, hosts)| {
+                if hosts.is_empty() {
+                    rrid.clone()
+                } else {
+                    format!("{} of {rrid}", hosts.join(", "))
+                }
+            });
             parts.push(format!(
                 "lock state unknown on {} (release timed out); check with \
-                 `list_locks -T <rrid>` and release with `unlock -T <rrid>` once no \
-                 operation is running on that template",
-                self.unknown.join(", ")
+                 `list_locks -T <rrid>` and release with `unlock -T <rrid> -t <host>` \
+                 once no operation is running on that template",
+                templates.collect::<Vec<_>>().join("; ")
             ));
         }
         if self.null_group_unknown {
-            parts.push(
-                "lock state unknown on hosts attached with no report loaded (release \
-                 timed out); check with `list_locks` and release with `unlock` while no \
-                 template is loaded and no operation is running"
-                    .to_owned(),
-            );
+            let hosts = if self.null_hosts_unknown.is_empty() {
+                "hosts".to_owned()
+            } else {
+                format!("{},", self.null_hosts_unknown.join(", "))
+            };
+            parts.push(format!(
+                "lock state unknown on {hosts} attached with no report loaded (release \
+                 timed out); check with `list_locks` and release with `unlock -t <host>` \
+                 while no template is loaded and no operation is running"
+            ));
         }
         if self.stalled {
             parts.push(
                 "lock state unknown (the session was busy, so the release never ran); \
-                 check with `list_locks` and release with `unlock` once no operation is \
-                 running"
+                 check with `list_locks` and release with `unlock -t <host>` once no \
+                 operation is running"
                     .to_owned(),
             );
         }
         if parts.is_empty() {
-            None
-        } else {
-            Some(parts.join("; "))
+            return None;
         }
+        let mut clause = parts.join("; ");
+        if !self.failed.is_empty()
+            || !self.unknown.is_empty()
+            || self.null_group_unknown
+            || self.stalled
+        {
+            clause.push_str(RESERVATION_CAVEAT);
+        }
+        Some(clause)
     }
 }
 
@@ -715,6 +744,14 @@ pub(crate) fn forced_abort_note(unlocked: &AbortUnlock) -> String {
         note.push_str(&clause);
     }
     note
+}
+
+/// What the release of one template got done, readable after it was cut off.
+#[derive(Default)]
+struct TemplateRelease {
+    outcomes: StdMutex<HeldOutcomes>,
+    /// The hosts an attach left out of the group with a lock possibly written.
+    unattached: StdMutex<Vec<String>>,
 }
 
 /// Whether a post-abort release takes each template's holds itself, or runs
@@ -4013,48 +4050,48 @@ impl McpSession {
         // reached it was force-aborted, so leaving its `/var/lock/mtui.lock`
         // held would otherwise survive until the session ends (teardown) —
         // which under a long-lived MCP server may be never.
-        let mut null_outcomes = BTreeMap::new();
+        // Owned here, so a release that is cut off leaves what it got done.
+        let null_outcomes = StdMutex::new(HeldOutcomes::new());
         if with_null {
             let groups = u32::try_from(targets.len().saturating_add(1)).unwrap_or(u32::MAX);
             let share = deadline.saturating_duration_since(Instant::now()) / groups;
             let null_unlock = async {
                 let mut session = self.session.lock().await;
-                session.unlock_null_group_held().await
+                session.unlock_null_group_held(&null_outcomes).await;
             };
-            match tokio::time::timeout(share, null_unlock).await {
-                Ok(outcomes) => null_outcomes = outcomes,
-                Err(_) => {
-                    tracing::warn!(?budget, "post-abort unlock of the null group timed out");
-                    // The sentinel has no RRID, so it does not belong in
-                    // `unknown` (whose remedy points at `list_locks -T <rrid>`);
-                    // it gets its own clause with the bare-tool remedy.
-                    summary.null_group_unknown = true;
-                }
+            if tokio::time::timeout(share, null_unlock).await.is_err() {
+                tracing::warn!(?budget, "post-abort unlock of the null group timed out");
+                // The sentinel has no RRID, so it does not belong in
+                // `unknown` (whose remedy points at `list_locks -T <rrid>`);
+                // it gets its own clause with the bare-tool remedy.
+                summary.null_group_unknown = true;
             }
         }
 
         for rrid in targets {
             let left = deadline.saturating_duration_since(Instant::now());
+            let release = TemplateRelease::default();
             let unlock = async {
                 match holds {
-                    Holds::Retake => self.unlock_template(&rrid).await,
-                    Holds::Held => self.unlock_template_held(&rrid).await,
+                    Holds::Retake => self.unlock_template(&rrid, &release).await,
+                    Holds::Held => self.unlock_template_held(&rrid, &release).await,
                 }
             };
-            match tokio::time::timeout(left, unlock).await {
-                Ok((outcomes, unattached)) => {
-                    summary.absorb(outcomes);
-                    summary.unattached.extend(unattached);
-                }
-                Err(_) => {
-                    tracing::warn!(rrid = %rrid, ?budget, "post-abort unlock timed out");
-                    summary.unknown.push(rrid);
-                }
+            let timed_out = tokio::time::timeout(left, unlock).await.is_err();
+            let outcomes = std::mem::take(&mut *lock_unpoisoned(&release.outcomes));
+            let open = summary.absorb(outcomes);
+            summary
+                .unattached
+                .append(&mut lock_unpoisoned(&release.unattached));
+            if timed_out {
+                tracing::warn!(rrid = %rrid, ?open, ?budget, "post-abort unlock timed out");
+                summary.unknown.push((rrid, open));
             }
         }
 
         // After the loop: `unlocked` is insertion-ordered, templates first.
-        summary.absorb(null_outcomes);
+        let null_outcomes = std::mem::take(&mut *lock_unpoisoned(&null_outcomes));
+        summary.null_hosts_unknown = summary.absorb(null_outcomes);
         // Two templates can have left the same host.
         summary.unattached.sort();
         summary.unattached.dedup();
@@ -4074,32 +4111,30 @@ impl McpSession {
     /// They shut out a same-RRID dispatch and any exclusive one, which is all
     /// this pass needs, but they are not a crate-wide guarantee:
     /// `close_with_timeout` locks entries gate-free.
-    async fn unlock_template(&self, rrid: &str) -> (BTreeMap<String, LockOutcome>, Vec<String>) {
+    async fn unlock_template(&self, rrid: &str, release: &TemplateRelease) {
         // The holds `command_lock` takes, in its order, and only one rrid lock
         // at a time, so this cannot deadlock against a concurrent dispatch.
         let _holds = Caller::current_or("job_cancel")
             .scope(self.release_lock(rrid))
             .await;
-        self.unlock_template_held(rrid).await
+        self.unlock_template_held(rrid, release).await;
     }
 
     /// [`unlock_template`](Self::unlock_template) under holds the caller
-    /// already took. The second half names its unattached hosts.
-    async fn unlock_template_held(
-        &self,
-        rrid: &str,
-    ) -> (BTreeMap<String, LockOutcome>, Vec<String>) {
+    /// already took.
+    async fn unlock_template_held(&self, rrid: &str, release: &TemplateRelease) {
         // The preamble already dropped any guard the aborted dispatch left.
         let entry = self.session.lock().await.templates.handle(rrid);
         // Unloaded since the job was minted: nothing of ours to release.
         let Some(entry) = entry else {
-            return Default::default();
+            return;
         };
         // The scoped path's inner dispatch task is aborted asynchronously, so it
         // may still hold this entry briefly; the caller's budget bounds the wait.
         let mut report = entry.lock().await;
-        let outcomes = report.base_mut().targets.unlock_held().await;
-        (outcomes, report.base().unattached.names())
+        *lock_unpoisoned(&release.unattached) = report.base().unattached.names();
+        let targets = &mut report.base_mut().targets;
+        targets.unlock_held(&release.outcomes).await;
     }
 
     /// Look up a job record by id, or the refusal naming why it is not here:
@@ -9198,6 +9233,190 @@ mod tests {
         writer.await.expect("writer ran").expect("exclusive hold");
     }
 
+    /// A host `name` over `conn` that this session holds the operation lock of.
+    async fn locked_host(name: &str, conn: MockConnection) -> mtui_hosts::Target {
+        let state = mtui_types::enums::TargetState::Enabled;
+        let mut target = mtui_hosts::Target::with_connection(name, state, Box::new(conn));
+        target.lock("").await.expect("operation lock taken");
+        target
+    }
+
+    /// Every way the release of a host can end, beside one that never does.
+    async fn hosts_beside_a_hanging_one() -> (Vec<mtui_hosts::Target>, MockConnection) {
+        use mtui_hosts::Connection;
+
+        let hanging = MockConnection::new("hanging")
+            .with_blocking_sftp_remove(Arc::new(tokio::sync::Notify::new()));
+        let stolen = MockConnection::new("stolen");
+        let mut targets = vec![
+            locked_host("released", MockConnection::new("released")).await,
+            locked_host("hanging", hanging.clone()).await,
+            locked_host(
+                "failing",
+                MockConnection::new("failing").failing_sftp_remove(),
+            )
+            .await,
+            locked_host("stolen", stolen.clone()).await,
+        ];
+        stolen
+            .clone()
+            .sftp_write(
+                std::path::Path::new(TARGET_LOCK_PATH),
+                b"1700000000:alice:4242:busy",
+                false,
+            )
+            .await
+            .expect("taken over");
+        // A reservation the release finds in a file left, a plain one, and a
+        // host this session never locked.
+        let unread = MockConnection::new("unread")
+            .with_exclusive_write_unanswered(TARGET_LOCK_PATH)
+            .with_open_error_after_create(TARGET_LOCK_PATH);
+        for (name, conn, comment) in [
+            ("unread", unread, Some("reserved")),
+            (
+                "reserved",
+                MockConnection::new("reserved"),
+                Some("reserved"),
+            ),
+            ("untouched", MockConnection::new("untouched"), None),
+        ] {
+            let state = mtui_types::enums::TargetState::Enabled;
+            let mut target = mtui_hosts::Target::with_connection(name, state, Box::new(conn));
+            if let Some(comment) = comment {
+                assert_eq!(target.lock(comment).await.is_err(), name == "unread");
+            }
+            targets.push(target);
+        }
+        (targets, hanging)
+    }
+
+    fn report_on(
+        config: Config,
+        rrid: &str,
+        targets: Vec<mtui_hosts::Target>,
+    ) -> mtui_testreport::ObsReport {
+        use mtui_testreport::{ObsReport, TestReport};
+
+        let mut report = ObsReport::new(config);
+        report.base_mut().rrid = Some(mtui_types::RequestReviewID::parse(rrid).unwrap());
+        report.base_mut().targets = mtui_hosts::HostsGroup::new(targets, false);
+        report
+    }
+
+    /// What `note` says of each host, whatever the remedies around it.
+    fn assert_only_the_hanging_host_is_unknown(note: &str, unknown: &str) {
+        for part in [
+            "unlocked: released; ",
+            "unlock FAILED on failing (",
+            unknown,
+        ] {
+            assert_eq!(note.matches(part).count(), 1, "{part}: {note}");
+        }
+        assert!(
+            note.contains("still locked: stolen (held by alice"),
+            "{note}"
+        );
+        assert_eq!(note.matches("lock state unknown").count(), 1, "{note}");
+        for silent in ["unread", "reserved", "untouched"] {
+            assert!(!note.contains(silent), "{silent}: {note}");
+        }
+    }
+
+    /// One host outlasts the budget; the others' outcomes are reported, by a
+    /// cancel and by a panic alike.
+    #[tokio::test(start_paused = true)]
+    async fn a_hanging_host_hides_no_other_host_after_an_abort() {
+        for panicked in [false, true] {
+            use mtui_testreport::TestReport;
+
+            let (targets, hanging) = hosts_beside_a_hanging_one().await;
+            let sess = McpSession::new(Config::default());
+            {
+                let mut guard = sess.session().lock().await;
+                let mut report = report_on(guard.config.clone(), LOCK_RRID_A, targets);
+                let left = mtui_testreport::Unattached {
+                    target: locked_host("left", MockConnection::new("left")).await,
+                    pool: false,
+                };
+                report.base_mut().unattached.push(left);
+                guard.templates.add(Box::new(report));
+            }
+            let scope = CallScope::Templates(vec![LOCK_RRID_A.to_owned()]);
+            let started = tokio::time::Instant::now();
+
+            let summary = if panicked {
+                sess.release_after_panic(&scope, false).await
+            } else {
+                sess.unlock_after_abort(&scope, ABORT_UNLOCK_BUDGET).await
+            };
+
+            assert_eq!(started.elapsed(), ABORT_UNLOCK_BUDGET, "{panicked}");
+            let note = forced_abort_note(&summary);
+            assert_only_the_hanging_host_is_unknown(
+                &note,
+                &format!(
+                    "lock state unknown on hanging of {LOCK_RRID_A} (release timed out); check \
+                     with `list_locks -T <rrid>` and release with `unlock -T <rrid> -t <host>` \
+                     once no operation is running on that template{RESERVATION_CAVEAT}"
+                ),
+            );
+            assert!(note.contains("may still be locked: left, "), "{note}");
+            assert!(still_locked(&hanging));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hanging_host_hides_no_other_host_attached_without_a_report() {
+        let (targets, hanging) = hosts_beside_a_hanging_one().await;
+        let sess = McpSession::new(Config::default());
+        for target in targets {
+            sess.session().lock().await.targets_mut().add(target);
+        }
+
+        let summary = sess
+            .unlock_after_abort(&CallScope::NothingLoaded, ABORT_UNLOCK_BUDGET)
+            .await;
+
+        assert_only_the_hanging_host_is_unknown(
+            &forced_abort_note(&summary),
+            &format!(
+                "lock state unknown on hanging, attached with no report loaded (release timed \
+                 out); check with `list_locks` and release with `unlock -t <host>` while no \
+                 template is loaded and no operation is running{RESERVATION_CAVEAT}"
+            ),
+        );
+        assert!(still_locked(&hanging));
+    }
+
+    /// Two templates, one cut off before its turn: that one is named as a whole.
+    #[tokio::test(start_paused = true)]
+    async fn a_template_the_release_never_reached_is_named_as_a_whole() {
+        let sess = McpSession::new(Config::default());
+        let (targets, _hanging) = hosts_beside_a_hanging_one().await;
+        {
+            let mut guard = sess.session().lock().await;
+            let report = report_on(guard.config.clone(), LOCK_RRID_A, targets);
+            guard.templates.add(Box::new(report));
+            let beta = locked_host("beta", MockConnection::new("beta")).await;
+            let report = report_on(guard.config.clone(), LOCK_RRID_B, vec![beta]);
+            guard.templates.add(Box::new(report));
+        }
+        let entry = sess.session().lock().await.templates.handle(LOCK_RRID_B);
+        let _busy = entry.expect("loaded").lock_owned().await;
+
+        let scope = CallScope::Templates(vec![LOCK_RRID_A.to_owned(), LOCK_RRID_B.to_owned()]);
+        let note = forced_abort_note(&sess.unlock_after_abort(&scope, ABORT_UNLOCK_BUDGET).await);
+
+        assert_only_the_hanging_host_is_unknown(
+            &note,
+            &format!(
+                "lock state unknown on hanging of {LOCK_RRID_A}; {LOCK_RRID_B} (release timed out)"
+            ),
+        );
+        assert!(!note.contains("beta"), "{note}");
+    }
+
     /// A host an attach left with a lock written is in no group, so
     /// only the note can tell the client about it, once however many templates
     /// left it.
@@ -10244,7 +10463,7 @@ mod tests {
             "every failed host must be named, not just the first: {msg}"
         );
         assert!(
-            msg.contains("retry `unlock` once the host is reachable"),
+            msg.contains("retry `unlock -t <host>` once the host is reachable"),
             "the failure arm must steer at list_locks + retry, not --force: {msg}"
         );
         assert!(
@@ -10259,13 +10478,102 @@ mod tests {
         assert!(still_locked(&broken2), "the failed removal claimed success");
     }
 
+    fn ended<const N: usize>(outcomes: [(String, LockOutcome); N]) -> HeldOutcomes {
+        outcomes.map(|(host, outcome)| (host, Some(outcome))).into()
+    }
+
+    /// The sentinel's release was cut off before it began, so no host is known.
+    #[test]
+    fn abort_unlock_names_the_unreported_group_when_it_was_not_reached() {
+        let summary = AbortUnlock {
+            null_group_unknown: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            summary.clause().as_deref(),
+            Some(
+                "lock state unknown on hosts attached with no report loaded (release timed out); \
+                 check with `list_locks` and release with `unlock -t <host>` while no template \
+                 is loaded and no operation is running; `unlock` also removes a reservation or \
+                 testing lock, without `-t` on every host"
+            )
+        );
+    }
+
+    /// The open hosts of one template share its RRID, and the caveat about
+    /// `unlock` comes once however many remedies name it.
+    #[test]
+    fn abort_unlock_groups_the_open_hosts_of_a_template() {
+        let hosts = |names: &[&str]| names.iter().map(|&n| n.to_owned()).collect::<Vec<_>>();
+        let mut summary = AbortUnlock {
+            unknown: vec![
+                (LOCK_RRID_A.to_owned(), hosts(&["h1", "h2"])),
+                (LOCK_RRID_B.to_owned(), hosts(&["h3"])),
+            ],
+            null_group_unknown: true,
+            null_hosts_unknown: hosts(&["h4", "h5"]),
+            ..Default::default()
+        };
+        summary.absorb(ended([(
+            "h6".to_owned(),
+            LockOutcome::Failed("boom".to_owned()),
+        )]));
+        let clause = summary.clause().expect("unknown hosts must render");
+        for part in [
+            &format!("unknown on h1, h2 of {LOCK_RRID_A}; h3 of {LOCK_RRID_B} (release"),
+            "unknown on h4, h5, attached with no report loaded",
+        ] {
+            assert!(clause.contains(part), "{part}: {clause}");
+        }
+        assert_eq!(clause.matches(RESERVATION_CAVEAT).count(), 1, "{clause}");
+        assert!(clause.ends_with(RESERVATION_CAVEAT), "{clause}");
+    }
+
+    /// The caveat belongs to a remedy that names a plain `unlock`.
+    #[test]
+    fn abort_unlock_without_an_unlock_remedy_has_no_caveat() {
+        let mut summary = AbortUnlock {
+            unattached: vec!["h2".to_owned()],
+            ..Default::default()
+        };
+        summary.absorb(ended([("h1".to_owned(), LockOutcome::Released)]));
+        let clause = summary.clause().expect("a released host must render");
+        assert!(!clause.contains("reservation"), "{clause}");
+    }
+
+    /// What the caveat says of `unlock`: with `-t` it removes the reservation
+    /// of that host alone, without it that of every host.
+    #[tokio::test]
+    async fn unlock_removes_the_reservations_of_the_hosts_it_acts_on() {
+        let sess = McpSession::new(Config::default());
+        let mocks = ["h1", "h2", "h3"].map(MockConnection::new);
+        let hosts: Vec<_> = ["h1", "h2", "h3"].into_iter().zip(mocks.clone()).collect();
+        load_with_hosts(&sess, LOCK_RRID_A, &hosts).await;
+        let registry = Arc::new(register_all());
+        let held = || mocks.each_ref().map(still_locked);
+        let run = async |name: &str, args: &[&str]| {
+            let mut argv = vec!["-T".to_owned(), LOCK_RRID_A.to_owned()];
+            argv.extend(args.iter().map(|&a| a.to_owned()));
+            sess.run_command(&registry, name, &argv)
+                .await
+                .expect("the command succeeds");
+        };
+
+        run("lock", &["-c", "reserved"]).await;
+        assert_eq!(held(), [true; 3], "fixture: every host is reserved");
+        run("unlock", &["-t", "h1"]).await;
+        assert_eq!(held(), [false, true, true]);
+        run("unlock", &[]).await;
+        assert_eq!(held(), [false; 3]);
+    }
+
     /// The `Failed` bucket is a transport error, not contention: `--force` only
     /// bypasses the ownership check, so the arm must steer at `list_locks` and
     /// a plain retry instead.
     #[test]
     fn abort_unlock_failed_arm_offers_no_force() {
         let mut summary = AbortUnlock::default();
-        summary.absorb(BTreeMap::from([(
+        summary.absorb(ended([(
             "h1".to_owned(),
             LockOutcome::Failed("boom".to_owned()),
         )]));
@@ -10276,7 +10584,8 @@ mod tests {
         );
         assert!(
             clause.contains("`list_locks`")
-                && clause.contains("retry `unlock` once the host is reachable"),
+                && clause.contains("retry `unlock -t <host>` once the host is reachable")
+                && clause.ends_with(RESERVATION_CAVEAT),
             "got: {clause}"
         );
         assert!(
@@ -10293,7 +10602,7 @@ mod tests {
             session_user: "bob".to_owned(),
             ..Default::default()
         };
-        summary.absorb(BTreeMap::from([(
+        summary.absorb(ended([(
             "h1".to_owned(),
             LockOutcome::Contended(LockOwner {
                 by: "alice".to_owned(),
@@ -10324,7 +10633,7 @@ mod tests {
             session_user: "bob".to_owned(),
             ..Default::default()
         };
-        summary.absorb(BTreeMap::from([(
+        summary.absorb(ended([(
             "h1".to_owned(),
             LockOutcome::Contended(LockOwner {
                 by: hostile_inline(80),
@@ -10351,7 +10660,7 @@ mod tests {
             session_user: "bob".to_owned(),
             ..Default::default()
         };
-        summary.absorb(BTreeMap::from([
+        summary.absorb(ended([
             (
                 "h1".to_owned(),
                 LockOutcome::Contended(LockOwner {
@@ -10398,7 +10707,7 @@ mod tests {
             session_user: "alice".to_owned(),
             ..Default::default()
         };
-        summary.absorb(BTreeMap::from([(
+        summary.absorb(ended([(
             "h1".to_owned(),
             LockOutcome::Contended(LockOwner {
                 by: "alice".to_owned(),
@@ -10452,10 +10761,15 @@ mod tests {
 
         assert!(msg.contains("forced abort"), "got: {msg}");
         assert!(
-            msg.contains(&format!("lock state unknown on {LOCK_RRID_A}")),
+            msg.contains(&format!(
+                "lock state unknown on host-slow of {LOCK_RRID_A} ("
+            )),
             "an expired release must not be reported as done: {msg}"
         );
-        assert!(msg.contains("list_locks -T <rrid>"), "got: {msg}");
+        assert!(
+            msg.contains("list_locks -T <rrid>") && msg.contains(RESERVATION_CAVEAT),
+            "got: {msg}"
+        );
         assert!(!msg.contains("unlocked:"), "nothing was unlocked: {msg}");
         // Grace + budget + slack: loose enough not to flake, tight enough that
         // waiting out even one 400ms host read would breach it.
@@ -10643,7 +10957,7 @@ mod tests {
 
         assert!(msg.contains("forced abort"), "got: {msg}");
         assert!(
-            msg.contains("lock state unknown on hosts attached with no report loaded"),
+            msg.contains("lock state unknown on null-host, attached with no report loaded"),
             "an expired sentinel release must be reported, with the bare-tool remedy: {msg}"
         );
         // The RRID-scoped remedy must not be shown for the RRID-less sentinel.
@@ -10759,7 +11073,7 @@ mod tests {
         );
         assert!(msg.contains("unlocked: null-host"), "got: {msg}");
         assert!(
-            !msg.contains("hosts attached with no report loaded"),
+            !msg.contains("attached with no report loaded"),
             "the sentinel release did not time out, so its remedy must not appear: {msg}"
         );
         assert!(
@@ -10952,7 +11266,7 @@ mod tests {
             "the blocked sentinel consumed the templates' budget: {msg}"
         );
         assert!(
-            msg.contains("lock state unknown on hosts attached with no report loaded"),
+            msg.contains("lock state unknown on null-host, attached with no report loaded"),
             "the sentinel was cut off at its share, so it must be reported unknown: {msg}"
         );
         assert!(
@@ -11380,6 +11694,12 @@ mod tests {
             msg.contains("the session was busy, so the release never ran"),
             "a skipped release must say so: {msg}"
         );
+        assert!(
+            msg.contains(&format!(
+                "release with `unlock -t <host>` once no operation is running{RESERVATION_CAVEAT}"
+            )),
+            "got: {msg}"
+        );
         assert!(!msg.contains("unlocked:"), "nothing was unlocked: {msg}");
         // Auto-advance fires the grace, then the budget: nothing else may wait.
         assert!(
@@ -11421,8 +11741,10 @@ mod tests {
             "the template that finished must be reported: {msg}"
         );
         assert!(
-            msg.contains(&format!("lock state unknown on {LOCK_RRID_B}")),
-            "the template that expired must be reported: {msg}"
+            msg.contains(&format!(
+                "lock state unknown on host-slow of {LOCK_RRID_B} ("
+            )),
+            "the host that expired must be reported: {msg}"
         );
         assert!(still_locked(&slow), "host-slow's lock is gone after all");
     }

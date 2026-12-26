@@ -977,21 +977,30 @@ impl HostsGroup {
     /// `lock <text>`). A lock file this group created but could not write is released
     /// too, unless it turns out to hold such a reservation.
     ///
-    /// A host this group never locked is absent from the returned map, so `Released`
-    /// means a hold really was dropped.
+    /// The caller applies a wall-clock budget and owns `collected`, as for
+    /// [`unlock_force`](Self::unlock_force). Every host to release is in it from the start,
+    /// `None` until its release ends, so a cut-off call tells which are still open. A host
+    /// this group never locked is absent, so `Released` means a hold really was dropped.
+    /// A reservation found in a file left ends as [`Skipped`](LockOutcome::Skipped).
     ///
     /// **Residual**: two groups in one process that both locked the same host, or an
     /// operator's bare `lock` on a group that later ran an operation, are
     /// indistinguishable.
-    pub async fn unlock_held(&mut self) -> BTreeMap<String, LockOutcome> {
-        let mut outcomes = self
-            .unlock_collecting(|t| {
-                t.holds_unmarked_operation_lock() || t.may_have_left_file(LockKind::Op)
-            })
-            .await;
-        // A reservation found in a file left is absent like any other.
-        outcomes.retain(|_, outcome| !matches!(outcome, LockOutcome::Skipped(_)));
-        outcomes
+    pub async fn unlock_held(
+        &mut self,
+        collected: &std::sync::Mutex<BTreeMap<String, Option<LockOutcome>>>,
+    ) {
+        let held =
+            |t: &Target| t.holds_unmarked_operation_lock() || t.may_have_left_file(LockKind::Op);
+        collected.lock().unwrap().extend(
+            self.targets()
+                .filter(|t| held(t))
+                .map(|t| (t.hostname().to_owned(), None)),
+        );
+        self.collect_fanout_into("unlock", held, collected, |t| {
+            boxed(async move { Some(Some(release_operation_lock(t, false).await)) })
+        })
+        .await;
     }
 
     /// Releases the named hosts' operation lock **only where this group's own
@@ -1074,27 +1083,7 @@ impl HostsGroup {
         S: Fn(&Target) -> bool + Send + Sync,
     {
         self.collect_fanout_into("unlock", select, collected, |t| {
-            boxed(async move {
-                if !force {
-                    match t.settle_left_lock(LockKind::Op).await {
-                        Ok(true) => return Some(LockOutcome::Released),
-                        Ok(false) => {}
-                        Err(e) => {
-                            tracing::warn!(host = %t.hostname(), error = %e, "unlock of the operation lock failed");
-                            return Some(LockOutcome::Failed(e.to_string()));
-                        }
-                    }
-                }
-                Some(if !t.has_lock(LockKind::Op) {
-                    LockOutcome::Skipped("not connected".to_owned())
-                } else if !force && t.holds_operation_lock() && !t.holds_unmarked_operation_lock() {
-                    LockOutcome::Skipped("reservation kept".to_owned())
-                } else {
-                    release_outcome(t.unlock_reporting(LockKind::Op, force).await, || {
-                        t.loaded_owner(LockKind::Op)
-                    })
-                })
-            })
+            boxed(async move { Some(release_operation_lock(t, force).await) })
         })
         .await;
     }
@@ -1989,6 +1978,30 @@ async fn undo_failed_lock(t: &mut Target, comment: &str) -> String {
         }
         Some(e @ HostError::InvalidLockFile { .. }) => format!("; {e}"),
         Some(e) => unreleased_clause(&[(t.hostname().to_owned(), e.to_string())]),
+    }
+}
+
+/// Releases one host's operation lock, for [`HostsGroup::unlock_where`] and
+/// [`HostsGroup::unlock_held`].
+async fn release_operation_lock(t: &mut Target, force: bool) -> LockOutcome {
+    if !force {
+        match t.settle_left_lock(LockKind::Op).await {
+            Ok(true) => return LockOutcome::Released,
+            Ok(false) => {}
+            Err(e) => {
+                tracing::warn!(host = %t.hostname(), error = %e, "unlock of the operation lock failed");
+                return LockOutcome::Failed(e.to_string());
+            }
+        }
+    }
+    if !t.has_lock(LockKind::Op) {
+        LockOutcome::Skipped("not connected".to_owned())
+    } else if !force && t.holds_operation_lock() && !t.holds_unmarked_operation_lock() {
+        LockOutcome::Skipped("reservation kept".to_owned())
+    } else {
+        release_outcome(t.unlock_reporting(LockKind::Op, force).await, || {
+            t.loaded_owner(LockKind::Op)
+        })
     }
 }
 
@@ -5612,6 +5625,19 @@ mod tests {
         }
     }
 
+    /// [`HostsGroup::unlock_held`] to its end, without the reservations it kept.
+    async fn unlock_held(g: &mut HostsGroup) -> BTreeMap<String, LockOutcome> {
+        let collected = std::sync::Mutex::new(BTreeMap::new());
+        g.unlock_held(&collected).await;
+        collected
+            .into_inner()
+            .unwrap()
+            .into_iter()
+            .map(|(host, outcome)| (host, outcome.expect("the release ended")))
+            .filter(|(_, outcome)| !matches!(outcome, LockOutcome::Skipped(_)))
+            .collect()
+    }
+
     fn reads(conn: &MockConnection) -> usize {
         let read = crate::connection::MockSftpOp::Open(TARGET_LOCK_PATH.into());
         conn.sftp_ops().iter().filter(|op| **op == read).count()
@@ -5621,7 +5647,7 @@ mod tests {
     /// aborted one.
     async fn release(g: &mut HostsGroup, held: bool) -> Option<LockOutcome> {
         let mut outcomes = if held {
-            g.unlock_held().await
+            unlock_held(g).await
         } else {
             g.unlock(None).await
         };
@@ -5747,7 +5773,7 @@ mod tests {
         target.lock("").await.unwrap_err();
         let mut g = HostsGroup::new(vec![target, over(&echo("h2"))], false);
 
-        let released = g.unlock_held().await;
+        let released = unlock_held(&mut g).await;
 
         assert_eq!(
             released,
@@ -7118,7 +7144,7 @@ mod tests {
         let locked = g.lock("", Some(&names)).await;
         assert_eq!(locked["h1"], LockOutcome::Acquired);
 
-        let released = g.unlock_held().await;
+        let released = unlock_held(&mut g).await;
         assert_eq!(released["h1"], LockOutcome::Released);
         assert!(
             !released.contains_key("h2"),
@@ -7135,6 +7161,46 @@ mod tests {
         let swept = g.unlock(None).await;
         assert_eq!(swept["h2"], LockOutcome::Released);
         assert!(sibling_handle.file_contents(TARGET_LOCK_PATH).is_none());
+    }
+
+    /// Cut off, it tells the host in progress and the one still waiting for its
+    /// turn from those that are done and the one it has no business with.
+    #[tokio::test]
+    async fn unlock_held_cut_off_lists_every_host_it_did_not_finish() {
+        let mut targets = Vec::new();
+        for (name, comment) in [
+            ("h1", Some("")),
+            ("h2", Some("")),
+            ("h3", Some("")),
+            ("h4", None),
+        ] {
+            let mut conn = MockConnection::new(name);
+            if name == "h2" {
+                conn = conn.with_blocking_sftp_remove(Arc::new(tokio::sync::Notify::new()));
+            }
+            let mut target = Target::with_connection(name, TargetState::Enabled, Box::new(conn));
+            if let Some(comment) = comment {
+                target.lock(comment).await.expect("locked");
+            }
+            targets.push(target);
+        }
+        let mut g = HostsGroup::new(targets, false);
+        g.set_max_parallel(1);
+        let collected = std::sync::Mutex::new(BTreeMap::new());
+
+        let cut = std::time::Duration::from_millis(50);
+        tokio::time::timeout(cut, g.unlock_held(&collected))
+            .await
+            .expect_err("h2 never ends");
+
+        assert_eq!(
+            collected.into_inner().unwrap(),
+            BTreeMap::from([
+                ("h1".to_owned(), Some(LockOutcome::Released)),
+                ("h2".to_owned(), None),
+                ("h3".to_owned(), None),
+            ])
+        );
     }
 
     /// `unlock_held` skips a comment-marked (exclusive) hold — the PI
@@ -7157,7 +7223,7 @@ mod tests {
         let plain: std::collections::BTreeSet<String> = ["h1".to_owned()].into_iter().collect();
         g.lock("", Some(&plain)).await;
 
-        let released = g.unlock_held().await;
+        let released = unlock_held(&mut g).await;
         assert_eq!(released["h1"], LockOutcome::Released);
         assert!(
             !released.contains_key("h2"),
@@ -7431,13 +7497,13 @@ mod tests {
             "a read must never establish a hold"
         );
 
-        let first = g.unlock_held().await;
+        let first = unlock_held(&mut g).await;
         assert_eq!(first["h1"], LockOutcome::Released);
         assert!(
             !g.get("h1").unwrap().holds_unmarked_operation_lock(),
             "the record must clear on release"
         );
-        let second = g.unlock_held().await;
+        let second = unlock_held(&mut g).await;
         assert!(
             second.is_empty(),
             "a second pass has nothing left to do: {second:?}"

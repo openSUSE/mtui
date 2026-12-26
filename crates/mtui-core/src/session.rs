@@ -1288,12 +1288,16 @@ impl Session {
     /// The mid-session analogue of [`take_teardown_units`](Self::take_teardown_units):
     /// the session continues, so this drives the sentinel's
     /// [`HostsGroup::unlock_held`] in place. That scopes to locks this group's own
-    /// targets took, leaving a foreign or comment-marked hold untouched.
+    /// targets took, leaving a foreign or comment-marked hold untouched, and
+    /// reports into `collected` the same way.
     ///
     /// The caller holds the session mutex across this call; the fan-out's
     /// per-host timeouts bound it.
-    pub async fn unlock_null_group_held(&mut self) -> BTreeMap<String, LockOutcome> {
-        self.null.base_mut().targets.unlock_held().await
+    pub async fn unlock_null_group_held(
+        &mut self,
+        collected: &std::sync::Mutex<BTreeMap<String, Option<LockOutcome>>>,
+    ) {
+        self.null.base_mut().targets.unlock_held(collected).await;
     }
 
     /// Re-installs the active handle for the registry's current active pointer.
