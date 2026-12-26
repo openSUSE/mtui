@@ -565,8 +565,9 @@ before its teardown reached the host.
 
 Attach the host with no update loaded (`add_host -t <host>`) and run
 `unlock -t <host> -f` (force) to remove a lock left by another user or session.
-Without `-t` it removes the locks of every enabled
-host, those other testers still use included. mtui also reaps locks older than
+A reservation (`lock -c`) of a session that is still running comes back with
+that session's next operation. Without `-t`, `unlock -f` removes the locks of every
+enabled host, those other testers still use included. mtui also reaps locks older than
 `[lock] stale_age` automatically on connect, unless their lease is live, and an
 expired lease of another mtui process of your user whatever its age (see
 [Leases](concepts.md#leases) for the full rules and

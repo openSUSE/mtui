@@ -1656,6 +1656,19 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   there. A skipped host does not fail the call, and without `-t` they still leave
   disabled hosts out without a line. `unlock --expired`, which checks such a host
   too, is unchanged (#1347). **MCP note:** no schema change.
+- A reservation (`lock -c`) or a Product Increment's testing lock is put back
+  after a reboot outside mtui. The reboot removes the lock file, and the next
+  `run`, `set_repo`, `update`, `prepare`, `downgrade`, `install` or
+  `uninstall` took a lock of its own instead and released it at its end, so
+  the host was free for others without a word. The next of these commands, or a
+  `lock` without a comment, now restores the reservation with its comment and
+  logs a warning, because others could lock the host in the meantime; when it
+  cannot, the one after it tries again. This also undoes an `unlock --force` by
+  another user, template or MCP session: a forced removal of a reservation lasts
+  only until the owner's next operation, and the owner's `unlock` or end of
+  session gives the reservation up. A plain `unlock` that finds another owner's
+  lock in its place now also forgets the reservation, so that it does not come
+  back later (#1341).
 - When an operation lock does not release, the advice of `run`, `lock`,
   `set_repo`, `update`, `prepare`, `downgrade`, `install` and `uninstall` is now
   to retry `unlock -t <host>`, for each host named. It was to retry `unlock`,
