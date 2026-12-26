@@ -617,6 +617,9 @@ enum Ownership {
 /// injected [`Connection`] and [`Clock`].
 pub struct TargetLock<C: Clock = SystemClock> {
     connection: Box<dyn Connection>,
+    /// The name `unlock -t` takes for this host: `host[:port]`, where the
+    /// connection knows only the host.
+    name: String,
     clock: C,
     i_am_user: String,
     i_am_pid: u32,
@@ -777,6 +780,7 @@ impl<C: Clock> TargetLock<C> {
         ownership: Ownership,
     ) -> Self {
         let mut lock = Self {
+            name: connection.hostname().to_owned(),
             connection,
             clock,
             i_am_user: config.session_user.clone(),
@@ -802,6 +806,11 @@ impl<C: Clock> TargetLock<C> {
         };
         lock.set_lease(super::lease::current());
         lock
+    }
+
+    /// Sets the name `unlock -t` takes for this host.
+    pub(crate) fn set_name(&mut self, name: String) {
+        self.name = name;
     }
 
     /// Leases this lock's lines through `keeper`, or writes them unleased
@@ -1020,13 +1029,15 @@ impl<C: Clock> TargetLock<C> {
 
     /// How a user removes this lock's file whoever made it. A host refused over
     /// its pool claim is not attached, and `unlock` reaches attached hosts only.
-    fn forced_removal(&self) -> &'static str {
+    /// `-t` comes first, so that a cut reply never holds a bare forced command.
+    fn forced_removal(&self) -> String {
+        let name = &self.name;
         match self.kind() {
-            LockKind::Op => "`unlock --force` removes it",
-            LockKind::Pool => {
-                "`unlock --pool --force` removes it once the host is attached, which \
+            LockKind::Op => format!("`unlock -t {name} --force` removes it"),
+            LockKind::Pool => format!(
+                "`unlock -t {name} --pool --force` removes it once the host is attached, which \
                  `add_host` does while no update is loaded"
-            }
+            ),
         }
     }
 
@@ -1757,11 +1768,12 @@ impl<C: Clock> TargetLock<C> {
             Ok(false) => return Ok(Create::Occupied),
             Err(e) => {
                 let retry = match self.kind() {
-                    LockKind::Op => "",
-                    LockKind::Pool => {
+                    LockKind::Op => String::new(),
+                    LockKind::Pool => format!(
                         "this session's next `add_host` of the host tries again, or, where it is \
-                         attached, `unlock --pool`; "
-                    }
+                         attached, `unlock -t {} --pool`; ",
+                        self.name
+                    ),
                 };
                 format!(
                     "; the file may still be there ({e}): {retry}if no other mtui is claiming \
@@ -4632,10 +4644,14 @@ mod tests {
     #[tokio::test]
     async fn the_invalid_error_names_the_host_the_path_and_the_way_out() {
         for (path, flag, key) in [
-            (TARGET_LOCK_PATH, "`unlock --force`", "`[lock] stale_age`"),
+            (
+                TARGET_LOCK_PATH,
+                "`unlock -t h1 --force`",
+                "`[lock] stale_age`",
+            ),
             (
                 POOL_LOCK_PATH,
-                "`unlock --pool --force`",
+                "`unlock -t h1 --pool --force`",
                 "`[lock] pool_stale_age`",
             ),
         ] {
@@ -5202,7 +5218,7 @@ mod tests {
             (
                 false,
                 TARGET_LOCK_PATH,
-                "): if no other mtui is claiming it, `unlock --force` removes it",
+                "): if no other mtui is claiming it, `unlock -t h1 --force` removes it",
             ),
             (true, POOL_LOCK_PATH, "while no update is loaded"),
         ] {

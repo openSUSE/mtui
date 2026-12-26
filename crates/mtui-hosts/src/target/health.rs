@@ -614,13 +614,13 @@ impl LockGate {
             ),
             Self::NotRead => "the operation lock was not read".to_owned(),
         };
-        // The remedy precedes the rationale, so the detail cap cuts the latter.
+        // For the detail cap: remedy before rationale, `-t` before `--force`.
         let (hint, joint) = match self {
             Self::Held {
                 may_be_stale: true, ..
             } => (
-                "; if no other mtui is claiming it, `unlock --force` removes it, or \
-                 `[lock] stale_age` reaps it",
+                "; if no other mtui is claiming it, `unlock -t <host> --force` removes it, \
+                 or `[lock] stale_age` reaps it",
                 "; meanwhile",
             ),
             _ => ("", ", and"),
@@ -1403,7 +1403,7 @@ mod tests {
             lock_holder(&row, "bob").map(|g| g.detail()),
             Some(format!(
                 "not run: the operation lock is held by {} since then; if no other mtui is \
-                 claiming it, `unlock --force` removes it, or `[lock] stale_age` reaps it; \
+                 claiming it, `unlock -t <host> --force` removes it, or `[lock] stale_age` reaps it; \
                  meanwhile a zypper probe could make its transaction exit 7",
                 hostile_inline_shown(80)
             ))
@@ -1435,7 +1435,7 @@ mod tests {
             detail(&row(false, None), "alice").as_deref(),
             Some(
                 "not run: the operation lock is held by alice (you) since Tuesday, \
-                 14.11.2023 22:13 UTC; if no other mtui is claiming it, `unlock --force` \
+                 14.11.2023 22:13 UTC; if no other mtui is claiming it, `unlock -t <host> --force` \
                  removes it, or `[lock] stale_age` reaps it; meanwhile a zypper probe could \
                  make its transaction exit 7"
             )
@@ -1444,7 +1444,7 @@ mod tests {
             detail(&row(false, None), "bob").as_deref(),
             Some(
                 "not run: the operation lock is held by alice since Tuesday, 14.11.2023 \
-                 22:13 UTC; if no other mtui is claiming it, `unlock --force` removes it, or \
+                 22:13 UTC; if no other mtui is claiming it, `unlock -t <host> --force` removes it, or \
                  `[lock] stale_age` reaps it; meanwhile a zypper probe could make its \
                  transaction exit 7"
             )
@@ -2765,7 +2765,7 @@ mod tests {
             "{h:?}"
         );
         let held = "not run: the operation lock is held by alice since Tuesday, 14.11.2023 \
-                    22:13 UTC; if no other mtui is claiming it, `unlock --force` removes it, or \
+                    22:13 UTC; if no other mtui is claiming it, `unlock -t <host> --force` removes it, or \
                     `[lock] stale_age` reaps it; meanwhile a zypper probe could make its \
                     transaction exit 7";
         assert_eq!(
@@ -2802,7 +2802,7 @@ mod tests {
         assert_eq!(
             report.hosts[0].checks[4].detail,
             "not run: the operation lock file is present but unreadable; if no other mtui is \
-             claiming it, `unlock --force` removes it, or `[lock] stale_age` reaps it; \
+             claiming it, `unlock -t <host> --force` removes it, or `[lock] stale_age` reaps it; \
              meanwhile a zypper probe could make its transaction exit 7"
         );
         assert_eq!(

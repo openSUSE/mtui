@@ -1333,8 +1333,8 @@ and nothing is written there.
   reaping it): on a host where another session holds it, or the file is
   unreadable, that probe is not sent and its check is `unknown`, naming the
   holder and the time the lock was taken and saying that, if no other mtui is
-  claiming it, `unlock --force` removes it, or it is reaped once older than
-  `[lock] stale_age`. Each zypper probe runs under the host's
+  claiming it, `unlock -t <host> --force` removes it, or it is reaped once
+  older than `[lock] stale_age`. Each zypper probe runs under the host's
   `timeout --kill-after=5 50`, which sends zypper SIGTERM after 50 s and
   SIGKILL 5 s later, before
   mtui stops waiting at 60 s; that the ZYpp lock is free afterwards is not

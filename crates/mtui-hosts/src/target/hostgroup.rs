@@ -950,10 +950,11 @@ impl HostsGroup {
                                 "held by {}; release it there",
                                 super::sibling_holder_name(&label)
                             ),
-                            None => {
-                                "not locked by this session; check list_locks, or unlock --force"
-                                    .to_owned()
-                            }
+                            None => format!(
+                                "not locked by this session; check list_locks, or unlock -t {} \
+                                 --force",
+                                t.hostname()
+                            ),
                         })
                     } else {
                         release_outcome(t.unlock_reporting(LockKind::Op, false).await, || {
@@ -4567,7 +4568,7 @@ mod tests {
             );
             assert!(line.ends_with("; the host may be unlocked"), "{line}");
             assert_eq!(
-                line.contains("`unlock --force` removes it"),
+                line.contains("`unlock -t h1 --force` removes it"),
                 !removable,
                 "{line}"
             );
@@ -4971,7 +4972,10 @@ mod tests {
 
         let reason = failed_lock(&mut g, "").await;
 
-        assert!(reason.contains("`unlock --force` removes it"), "{reason}");
+        assert!(
+            reason.contains("`unlock -t h1 --force` removes it"),
+            "{reason}"
+        );
         assert_eq!(h1.file_contents(TARGET_LOCK_PATH), Some(Vec::new()));
 
         // Cut off before its comment, it reads as this session's own plain lock.
@@ -5595,6 +5599,52 @@ mod tests {
         assert!(!g.get_mut("h1").unwrap().is_locked().await.unwrap());
     }
 
+    /// `unlock -t` takes the name a host was added by, port included.
+    #[tokio::test]
+    async fn the_forced_unlock_of_an_invalid_lock_file_names_the_host_as_t_takes_it() {
+        let name = "h1:2222";
+        for (path, flags) in [
+            (TARGET_LOCK_PATH, "--force"),
+            (POOL_LOCK_PATH, "--pool --force"),
+        ] {
+            let conn = MockConnection::new("h1").with_file(path, Vec::new());
+            let h1 = Target::with_connection(name, TargetState::Enabled, Box::new(conn));
+            let mut g = HostsGroup::new(vec![h1], false);
+
+            let outcome = if path == POOL_LOCK_PATH {
+                let collected = std::sync::Mutex::new(BTreeMap::new());
+                g.pool_unlock_collecting(false, &hosts(&[name]), &collected)
+                    .await;
+                collected.into_inner().unwrap().remove(name)
+            } else {
+                g.unlock(None).await.remove(name)
+            };
+
+            let Some(LockOutcome::Failed(reason)) = outcome else {
+                panic!("expected Failed, got {outcome:?}");
+            };
+            assert!(
+                reason.contains(&format!("`unlock -t {name} {flags}` removes it")),
+                "{reason}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_retry_for_a_claim_file_of_our_own_names_the_host_as_t_takes_it() {
+        let conn = MockConnection::new("h1")
+            .with_exclusive_write_left_empty(POOL_LOCK_PATH)
+            .failing_sftp_remove();
+        let mut h1 = Target::with_connection("h1:2222", TargetState::Enabled, Box::new(conn));
+
+        let err = h1.pool_claim("mtui pool").await.unwrap_err().to_string();
+
+        assert!(
+            err.contains("attached, `unlock -t h1:2222 --pool`; "),
+            "{err}"
+        );
+    }
+
     #[tokio::test]
     async fn lock_and_unlock_report_an_invalid_lock_file_as_failed_not_contended() {
         let (h1, handle) = invalid_lock_host("h1");
@@ -5997,7 +6047,7 @@ mod tests {
             "{msg}"
         );
         assert_eq!(msg.matches("unlock").count(), 1, "one remedy: {msg}");
-        assert!(msg.contains("`unlock --force` removes it"), "{msg}");
+        assert!(msg.contains("`unlock -t h1 --force` removes it"), "{msg}");
     }
 
     /// This call only writes unmarked lines, so a marked one is a sibling's.

@@ -546,8 +546,8 @@ until that command returns. An unresponsive host cannot hold the teardown:
 releasing its pool claim and closing it each give up after 45 seconds, and mtui
 names the host. The close retries the hung release, so each loaded template
 can take up to 90 seconds, and templates are torn down one after another. The
-claims and locks left on the host need `unlock --pool` and `unlock --force`
-once it answers again.
+claims and locks left on the host need `unlock --pool -t <host>` and
+`unlock --force -t <host>` once it answers again.
 
 ## How do I remove a dangling lock left by a crashed session?
 
@@ -558,10 +558,12 @@ its own locks, commented or not, so a lock that outlives its session means that
 session crashed or was killed (`SIGKILL`, a container stop) before its teardown
 reached the host.
 
-Reconnect to the same hosts and run `unlock -f` (force) to remove locks left by
-another user or session. mtui also reaps locks older than `[lock] stale_age`
-automatically on connect (see [Configuration](configuration.md)); `unlock -p`
-removes a pool-claim lock instead of the operation lock.
+Reconnect to the host and run `unlock -f -t <host>` (force) to remove a lock left
+by another user or session. Without `-t` it removes the locks of every enabled
+host, those other testers still use included. mtui also reaps locks older than
+`[lock] stale_age` automatically on connect (see
+[Configuration](configuration.md)); `unlock -p` removes a pool-claim lock instead
+of the operation lock.
 
 ## Which update should I pick up next?
 
