@@ -12,7 +12,7 @@
 //! `desc` is given (a strict no-op off a TTY), erased on stop and by the prompter's
 //! `suspend` guard during an interactive read.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -194,14 +194,16 @@ impl From<BTreeMap<String, String>> for Command {
 /// Runs a [`Command`] across a group of targets in parallel.
 ///
 /// When a [`PerHost`](Command::PerHost) map
-/// is given, hosts it does not cover are skipped entirely.
+/// is given, hosts it does not cover are skipped entirely. Returns the hosts
+/// among the others that the command was certainly never sent to.
 pub(crate) async fn run_command(
     targets: &mut BTreeMap<String, Target>,
     command: impl Into<Command>,
     is_repl: bool,
     max_parallel: usize,
-) {
+) -> BTreeSet<String> {
     let command = command.into();
+    let unsent = std::sync::Mutex::new(BTreeSet::new());
     run_fanout(
         targets,
         is_repl,
@@ -213,12 +215,16 @@ pub(crate) async fn run_command(
                 .for_host(t.hostname())
                 .expect("host was filtered to be covered")
                 .to_owned();
+            let unsent = &unsent;
             boxed(async move {
-                t.run(&cmd).await;
+                if !t.run(&cmd).await {
+                    unsent.lock().unwrap().insert(t.hostname().to_owned());
+                }
             })
         },
     )
     .await;
+    unsent.into_inner().unwrap()
 }
 
 /// Uploads `local` to `remote` on every target in parallel.

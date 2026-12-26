@@ -186,14 +186,19 @@ pub trait OperationGroup: Send {
     /// another owner.
     async fn update_lock(&mut self) -> Result<(), HostError>;
 
-    /// Runs the per-host command map.
-    async fn run(&mut self, commands: HostCommandMap);
+    /// Runs the per-host command map. Returns the hosts in it that their command was
+    /// certainly never sent to.
+    async fn run(&mut self, commands: HostCommandMap) -> BTreeSet<String>;
 
     /// [`run`](Self::run)s an install of `packages`, recording them as installed on
     /// each enabled host before its command is sent. A host keeps its earlier record
     /// where the command was never sent, or ended so that it cannot have installed
-    /// anything ([`PlanProvider::may_have_installed`]).
-    async fn run_install(&mut self, commands: HostCommandMap, packages: &[String]);
+    /// anything ([`PlanProvider::may_have_installed`]). Returns what `run` does.
+    async fn run_install(
+        &mut self,
+        commands: HostCommandMap,
+        packages: &[String],
+    ) -> BTreeSet<String>;
 
     /// Appends one colon-joined row to the remote history file of each enabled host in
     /// `hosts`.
@@ -510,10 +515,11 @@ impl History {
 }
 
 /// [`Operation::run`]'s dispatch: runs the commands on every host the guard did not
-/// refuse, records `history`, checks each host, and reboots the transactional hosts
-/// whose check passed. A `history.sent` row is written on dispatch and the
-/// `history.done` row only for the hosts whose check and reboot then passed. The
-/// packages `installing` names are recorded on the hosts they may be left on.
+/// refuse, records `history` where the command may have been sent, checks each host,
+/// and reboots the transactional hosts whose check passed. A `history.sent` row is
+/// written on dispatch and the `history.done` row only for the hosts whose check and
+/// reboot then passed. The packages `installing` names are recorded on the hosts they
+/// may be left on.
 async fn dispatch(
     group: &mut dyn OperationGroup,
     dry_runs: &DryRuns,
@@ -533,11 +539,12 @@ async fn dispatch(
         .into_iter()
         .filter(|(host, _)| !refused.contains(host))
         .collect();
-    let dispatched: BTreeSet<String> = commands.iter().map(|(h, _)| h.clone()).collect();
-    match installing {
+    let mut dispatched: BTreeSet<String> = commands.iter().map(|(h, _)| h.clone()).collect();
+    let unsent = match installing {
         Some(packages) => group.run_install(commands, packages).await,
         None => group.run(commands).await,
-    }
+    };
+    dispatched.retain(|h| !unsent.contains(h));
 
     // Record history after the command dispatched but before the reboot: a host that
     // never comes back cannot be written to afterwards.
@@ -863,13 +870,18 @@ mod tests {
             Ok(())
         }
 
-        async fn run(&mut self, commands: HostCommandMap) {
+        async fn run(&mut self, commands: HostCommandMap) -> BTreeSet<String> {
             self.ran = true;
             self.events.lock().unwrap().push(Event::Run(commands));
+            BTreeSet::new()
         }
 
-        async fn run_install(&mut self, commands: HostCommandMap, _packages: &[String]) {
-            self.run(commands).await;
+        async fn run_install(
+            &mut self,
+            commands: HostCommandMap,
+            _packages: &[String],
+        ) -> BTreeSet<String> {
+            self.run(commands).await
         }
 
         fn cancel_requested(&self) -> bool {

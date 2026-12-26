@@ -364,9 +364,10 @@ pub async fn perform_update_with_rollback(
 
 /// Records a workflow op in the remote history file of each of `hosts`.
 ///
-/// Called after the command has dispatched — a row must never claim work that
-/// never started — but *before* any transactional reboot, since a host that
-/// does not come back can no longer be written to.
+/// Called after the command has dispatched, without the hosts it was certainly
+/// never sent to — a row must never claim work that never started — but
+/// *before* any transactional reboot, since a host that does not come back can
+/// no longer be written to.
 ///
 /// `id_field` carries the RRID for the ops that log one (`update`,
 /// `downgrade-sent`, `downgrade`, and `prepare` unless `--installed`). A `downgrade`
@@ -1564,6 +1565,7 @@ async fn prepare_body(
     // Where each dispatched host's prepare entry lands, and when it was sent.
     let mut starts: BTreeMap<String, usize> = BTreeMap::new();
     let mut sent = None;
+    let mut unsent: BTreeSet<String> = BTreeSet::new();
     // Each recorded host's prepared packages from before this prepare.
     let mut earlier: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut check_failures: Vec<UpdateError> = Vec::new();
@@ -1673,10 +1675,10 @@ async fn prepare_body(
             sent = epoch_secs();
             // `--installed` narrows each list to what the host already had.
             if installed_only {
-                targets.run(Command::PerHost(cmd.clone())).await;
+                unsent = targets.run(Command::PerHost(cmd.clone())).await;
             } else {
                 earlier = prepared_on(targets, cmd.keys());
-                targets
+                unsent = targets
                     .run_recorded(cmd.clone(), |t| {
                         if let Some(list) = lists.get(t.hostname()) {
                             t.note_prepared(list);
@@ -1722,14 +1724,15 @@ async fn prepare_body(
     // * **Per host, not group-wide.** `dispatched` excludes hosts whose release
     //   key does not resolve or whose template does not render — the hosts
     //   failed below with "nothing was installed"; the row is an interop
-    //   contract and must not contradict that verdict.
+    //   contract and must not contradict that verdict. `unsent` hosts, still
+    //   in `dispatched` for the verdict, can answer again by now.
     // * **The host's own list.** Under `--installed` hosts of one group receive
     //   different lists.
     //
     // An empty list, a cancel before dispatch, or no command built leaves no row.
     // One fan-out per distinct list.
     let mut by_list: BTreeMap<Vec<String>, BTreeSet<String>> = BTreeMap::new();
-    for host in &dispatched {
+    for host in dispatched.difference(&unsent) {
         if let Some(list) = lists.get(host) {
             by_list
                 .entry(list.clone())
@@ -2568,8 +2571,10 @@ async fn downgrade_body(
         .collect();
 
     // Hosts a downgrade command was dispatched to, each with the packages it
-    // was sent for: only these get a sent row, naming only those packages.
+    // was sent for: only these, less the `unsent`, get a sent row, naming only
+    // those packages.
     let mut dispatched: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut unsent: BTreeSet<String> = BTreeSet::new();
     let mut failed_downgrade: BTreeSet<String> = BTreeSet::new();
 
     // The last checkpoint: past it every host's one transaction is sent.
@@ -2595,7 +2600,7 @@ async fn downgrade_body(
         }
     }
     if !combined.is_empty() {
-        targets.run(Command::PerHost(combined.clone())).await;
+        unsent = targets.run(Command::PerHost(combined.clone())).await;
         dispatched.extend(combined.keys().map(|h| (h.clone(), sets[h].names.clone())));
         // Only the hosts that ran the command: a host outside `combined` (e.g.
         // a dead-probe one) still carries a stale `-1` that would trip the
@@ -2670,7 +2675,7 @@ async fn downgrade_body(
     // host that never comes back cannot be written to afterwards, and that is
     // the host whose state an operator most needs to reconstruct.
     let mut by_list: BTreeMap<&[String], BTreeSet<String>> = BTreeMap::new();
-    for (host, sent) in &dispatched {
+    for (host, sent) in dispatched.iter().filter(|(h, _)| !unsent.contains(*h)) {
         by_list.entry(sent).or_default().insert(host.clone());
     }
     for (sent, hosts) in by_list {
@@ -3839,7 +3844,7 @@ async fn update_run_phase(
     let starts = targets.log_ends(&dispatched);
     let sent = epoch_secs();
     let earlier = applied_on(targets, &dispatched);
-    targets
+    let unsent = targets
         .run_recorded(commands, |t| {
             t.note_update_applied(id, packages, mtui_hosts::Applied::Partly);
         })
@@ -3848,7 +3853,8 @@ async fn update_run_phase(
 
     // Before the reboot: a host that never comes back cannot be written to
     // afterwards, and its state is what an operator most needs to reconstruct.
-    add_op_history_for(targets, &dispatched, "update", id, packages).await;
+    let reached: BTreeSet<String> = dispatched.difference(&unsent).cloned().collect();
+    add_op_history_for(targets, &reached, "update", id, packages).await;
 
     let mut failures = run_checks_where(targets, registry, Role::Update, diagnostics, |h| {
         dispatched.contains(h)

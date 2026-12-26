@@ -633,6 +633,11 @@ sent, and its `uninstall` row only on a host whose check passed and that came
 back from its reboot, so a failed uninstall is not recorded as done and
 leaves a prepare entry open.
 
+A host that mtui could not reconnect to, so that the command never left mtui,
+gets none of these rows for it. After a lost session or a timeout, where the
+command may have run, it still gets one if it answers by the time the row is
+written.
+
 An `update` row records that the command was sent, not how it ended: a failed
 `update` still opens an entry. It is written once the command has returned, so
 an `update` aborted while the patch ran leaves no row of its own, and a later

@@ -637,8 +637,11 @@ impl HostsGroup {
     ///
     /// `cmd` accepts a single string (run on every host) or a per-host
     /// [`Command::PerHost`] map (hosts absent from the map are skipped).
-    pub async fn run(&mut self, cmd: impl Into<Command>) {
-        actions::run_command(&mut self.data, cmd, self.is_repl, self.max_parallel).await;
+    ///
+    /// Returns the covered hosts that the command was certainly never sent to,
+    /// disabled ones included.
+    pub async fn run(&mut self, cmd: impl Into<Command>) -> BTreeSet<String> {
+        actions::run_command(&mut self.data, cmd, self.is_repl, self.max_parallel).await
     }
 
     /// Runs a per-host command map like [`run`](Self::run), with `note` recording on
@@ -646,24 +649,26 @@ impl HostsGroup {
     ///
     /// The record is made as the host's turn comes, so an abort leaves none on a host
     /// still queued, and one on a host still being redialled. A host whose command was
-    /// never sent keeps the records it had.
+    /// never sent keeps the records it had, and is returned as by [`run`](Self::run).
     pub async fn run_recorded(
         &mut self,
         commands: BTreeMap<String, String>,
         note: impl Fn(&mut Target) + Sync,
-    ) {
+    ) -> BTreeSet<String> {
         let (commands, note) = (&commands, &note);
-        self.fanout(
+        self.collect_fanout(
             "run",
             |t| commands.contains_key(t.hostname()),
             |t| {
                 let command = commands
                     .get(t.hostname())
                     .expect("host was filtered to be covered");
-                boxed(t.run_recorded(command, note))
+                boxed(async move { (!t.run_recorded(command, note).await).then_some(()) })
             },
         )
-        .await;
+        .await
+        .into_keys()
+        .collect()
     }
 
     /// Drives `op` over every target `select` admits, in parallel, under a
@@ -1949,13 +1954,17 @@ impl OperationGroup for HostsGroup {
         HostsGroup::update_lock(self, None).await
     }
 
-    async fn run_install(&mut self, commands: HostCommandMap, packages: &[String]) {
+    async fn run_install(
+        &mut self,
+        commands: HostCommandMap,
+        packages: &[String],
+    ) -> BTreeSet<String> {
         let map: BTreeMap<String, String> = commands.into_iter().collect();
         let earlier: Vec<(String, Vec<String>)> = map
             .keys()
             .filter_map(|h| Some((h.clone(), self.data.get(h)?.leftovers().installed)))
             .collect();
-        self.run_recorded(map, |t| t.note_installed(packages)).await;
+        let unsent = self.run_recorded(map, |t| t.note_installed(packages)).await;
         for (host, installed) in earlier {
             let Some(target) = self.data.get_mut(&host) else {
                 continue;
@@ -1978,11 +1987,12 @@ impl OperationGroup for HostsGroup {
                 target.restore_installed(installed);
             }
         }
+        unsent
     }
 
-    async fn run(&mut self, commands: HostCommandMap) {
+    async fn run(&mut self, commands: HostCommandMap) -> BTreeSet<String> {
         let map: BTreeMap<String, String> = commands.into_iter().collect();
-        HostsGroup::run(self, Command::PerHost(map)).await;
+        HostsGroup::run(self, Command::PerHost(map)).await
     }
 
     async fn add_history(&mut self, hosts: &BTreeSet<String>, fields: &[String]) {
@@ -2465,6 +2475,33 @@ mod tests {
             matches!(&outcomes["h2"], Err(HostError::Connect { host, .. }) if host == "h2"),
             "failing host is named in the outcome map"
         );
+    }
+
+    /// Both runs return a host only when its command certainly never left mtui.
+    #[tokio::test]
+    async fn a_run_returns_only_the_hosts_the_command_was_never_sent_to() {
+        let target = |name: &str, state, conn| Target::with_connection(name, state, Box::new(conn));
+        let on = TargetState::Enabled;
+        let mut g = HostsGroup::new(
+            vec![
+                target("ran", on, echo("ran")),
+                target("timeout", on, echo("timeout").with_timeout("c")),
+                target("transport", on, echo("transport").with_run_error("c")),
+                target("unsent", on, echo("unsent").with_unsent("c")),
+                target("disabled", TargetState::Disabled, echo("disabled")),
+                target("uncovered", on, echo("uncovered").with_unsent("c")),
+            ],
+            false,
+        );
+        let covered: BTreeMap<String, String> = g
+            .names()
+            .into_iter()
+            .filter(|h| h != "uncovered")
+            .map(|h| (h, "c".to_owned()))
+            .collect();
+        let expected = BTreeSet::from(["disabled".to_owned(), "unsent".to_owned()]);
+        assert_eq!(g.run(covered.clone()).await, expected);
+        assert_eq!(g.run_recorded(covered, |_| {}).await, expected);
     }
 
     /// The history fan-out is never gated on cancellation.

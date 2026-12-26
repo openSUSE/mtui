@@ -1402,17 +1402,19 @@ impl Target {
 
     /// [`run`](Self::run) that lets `note` record what the command may leave on the
     /// host before it is sent, for an abort that drops the run. The records are put
-    /// back when the command was never sent.
-    async fn run_recorded(&mut self, command: &str, note: impl FnOnce(&mut Self)) {
+    /// back when the command was never sent. Returns what `run` does.
+    async fn run_recorded(&mut self, command: &str, note: impl FnOnce(&mut Self)) -> bool {
         let earlier = (
             self.installed.clone(),
             self.prepared.clone(),
             self.applied.clone(),
         );
         note(self);
-        if !self.run(command).await {
+        let sent = self.run(command).await;
+        if !sent {
             (self.installed, self.prepared, self.applied) = earlier;
         }
+        sent
     }
 
     /// Runs `command` like [`run`](Self::run) on an enabled host but records

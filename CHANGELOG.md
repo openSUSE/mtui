@@ -1646,6 +1646,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- A host that an `update`, `prepare`, `downgrade`, `install` or `uninstall`
+  was never sent to, because mtui could not reconnect to it, no longer gets a
+  row for that command in its history when it answers again by the time the
+  rows are written. `list_history` then showed a command that never ran there.
+  Where the command may have reached the host, as after a lost session or a
+  timeout, the row is still written (#1330).
 - With two sessions of one process on the same Product Increment, an operation
   lock that a cut-off `add_host` of one session left on a host made `update`
   and the other operations refuse in the session that attached the host since.

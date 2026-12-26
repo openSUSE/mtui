@@ -191,6 +191,94 @@ async fn a_host_the_command_was_never_sent_to_is_not_named_as_carrying_it() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// The workflow rows in `conn`'s remote history, without timestamp and user.
+fn history(conn: &MockConnection) -> Vec<String> {
+    String::from_utf8(conn.file_contents("/var/log/mtui.log").unwrap_or_default())
+        .unwrap()
+        .lines()
+        .filter_map(|l| l.splitn(3, ':').nth(2))
+        .filter(|row| !row.starts_with("connect"))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// h2 answers again by the time the rows are written, so only what mtui knows
+/// about the run can keep a false one off it.
+#[tokio::test(start_paused = true)]
+async fn only_a_host_the_command_was_never_sent_to_gets_no_history_row() {
+    let mut wrong = Vec::new();
+    for (line, marks, answer, row) in [
+        (
+            "install pkg-x --allow-removal --allow-unassigned",
+            "zypper -n in ",
+            "",
+            "install:pkg-x".to_owned(),
+        ),
+        (
+            "uninstall pkg-x --allow-removal",
+            "zypper -n rm ",
+            "",
+            "uninstall-sent:pkg-x".to_owned(),
+        ),
+        (
+            "prepare --allow-removal --allow-unassigned",
+            "zypper -n in ",
+            "",
+            format!("prepare:{RRID}:pkg-a"),
+        ),
+        (
+            "prepare --installed --allow-removal --allow-unassigned",
+            "zypper -n in ",
+            "pkg-a\n",
+            "prepare:pkg-a".to_owned(),
+        ),
+        (
+            UPDATE,
+            "zypper -n patches",
+            "",
+            format!("update:{RRID}:pkg-a"),
+        ),
+        (
+            "downgrade --allow-removal --allow-unassigned",
+            "--oldpackage",
+            "pkg-a = 1.0-1\n",
+            format!("downgrade-sent:{RRID}:pkg-a"),
+        ),
+    ] {
+        let host = |name| conn_to(name).with_default(CommandLog::new("", answer, "", 0, 0));
+        let registry = register_all();
+        let plain = host("h1");
+        let mut on_one = session(&Buffer::default(), plain.clone());
+        let ended = dispatch_line(&registry, &mut on_one, line).await;
+        let commands = plain.commands();
+        let sent = commands
+            .iter()
+            .find(|c| c.contains(marks))
+            .unwrap_or_else(|| panic!("{line}: {ended:?} {commands:?}"));
+
+        let lost = CommandLog::new(sent, "", "", -1, 0);
+        for (what, h2, rows) in [
+            ("never sent", host("h2").with_unsent(sent), vec![]),
+            (
+                "lost session",
+                host("h2").with_response(sent, lost),
+                vec![row.clone()],
+            ),
+        ] {
+            let h1 = host("h1");
+            let buf = Buffer::default();
+            let mut both = session_over(&buf, vec![h1.clone(), h2.clone()]);
+            let ended = dispatch_line(&registry, &mut both, line).await;
+            assert!(ended.is_err(), "{line}, {what}: {}", buf.contents());
+            assert!(history(&h1).contains(&row), "{line}: {:?}", history(&h1));
+            if history(&h2) != rows {
+                wrong.push(format!("{line}, {what}: {:?}", history(&h2)));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// Drops `line` while `sent` runs on the host, then expects both teardowns to
 /// refuse, each printing `says`.
 async fn refused_after_an_abort(line: &str, sent: &str, says: &str) {
