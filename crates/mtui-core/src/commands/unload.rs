@@ -175,7 +175,7 @@ fn summary(rrid: &str, removed: &RemoveReport) -> String {
             msg.push_str(&format!("{failed} lock release failed, "));
         }
         msg.push_str(&format!(
-            "{} failed, {} still disconnecting)",
+            "{} failed to disconnect, {} still disconnecting)",
             removed.failed.len(),
             removed.stragglers.len()
         ));
@@ -196,7 +196,7 @@ mod tests {
         };
         assert_eq!(
             summary("SUSE:Maintenance:1:1", &removed),
-            "unloaded SUSE:Maintenance:1:1 (1 lock release unfinished, 0 failed, 0 still disconnecting)"
+            "unloaded SUSE:Maintenance:1:1 (1 lock release unfinished, 0 failed to disconnect, 0 still disconnecting)"
         );
         assert_eq!(
             summary("SUSE:Maintenance:1:1", &RemoveReport::default()),
@@ -212,7 +212,7 @@ mod tests {
         };
         assert_eq!(
             summary("SUSE:Maintenance:1:1", &removed),
-            "unloaded SUSE:Maintenance:1:1 (0 lock release unfinished, 1 failed, 0 still disconnecting)"
+            "unloaded SUSE:Maintenance:1:1 (0 lock release unfinished, 1 failed to disconnect, 0 still disconnecting)"
         );
     }
 
@@ -229,7 +229,7 @@ mod tests {
         };
         assert_eq!(
             summary("SUSE:Maintenance:1:1", &removed),
-            "unloaded SUSE:Maintenance:1:1 (1 lock release unfinished, 2 failed, 3 still disconnecting)"
+            "unloaded SUSE:Maintenance:1:1 (1 lock release unfinished, 2 failed to disconnect, 3 still disconnecting)"
         );
     }
 
@@ -359,11 +359,11 @@ mod tests {
             replies,
             [
                 "unloaded SUSE:Maintenance:1:1 (0 lock release unfinished, 1 lock release \
-                 failed, 0 failed, 0 still disconnecting)",
-                "unloaded SUSE:Maintenance:1:1 (1 lock release unfinished, 0 failed, 0 still \
-                 disconnecting)",
+                 failed, 0 failed to disconnect, 0 still disconnecting)",
+                "unloaded SUSE:Maintenance:1:1 (1 lock release unfinished, 0 failed to disconnect, 0 \
+                 still disconnecting)",
                 "unloaded SUSE:Maintenance:1:1 (1 lock release unfinished, 2 lock release \
-                 failed, 0 failed, 0 still disconnecting)",
+                 failed, 0 failed to disconnect, 0 still disconnecting)",
             ]
         );
     }
