@@ -993,6 +993,19 @@ impl HostsGroup {
         &mut self,
         collected: &std::sync::Mutex<BTreeMap<String, Option<LockOutcome>>>,
     ) {
+        self.unlock_held_with_rows(collected, &BTreeMap::new(), std::time::Duration::ZERO)
+            .await;
+    }
+
+    /// [`unlock_held`](Self::unlock_held) that writes each host in `rows` its history
+    /// row, for at most `limit`, right after that host's own release, whose outcome is
+    /// in `collected` by then.
+    pub async fn unlock_held_with_rows(
+        &mut self,
+        collected: &std::sync::Mutex<BTreeMap<String, Option<LockOutcome>>>,
+        rows: &BTreeMap<String, Vec<String>>,
+        limit: std::time::Duration,
+    ) {
         let held =
             |t: &Target| t.holds_unmarked_operation_lock() || t.may_have_left_file(LockKind::Op);
         collected.lock().unwrap().extend(
@@ -1000,9 +1013,38 @@ impl HostsGroup {
                 .filter(|t| held(t))
                 .map(|t| (t.hostname().to_owned(), None)),
         );
-        self.collect_fanout_into("unlock", held, collected, |t| {
-            boxed(async move { Some(Some(release_operation_lock(t, false).await)) })
-        })
+        // With rows, every host at once: a hung write must not hold a slot a release needs.
+        let bound = if rows.is_empty() {
+            self.max_parallel
+        } else {
+            self.data.len()
+        };
+        actions::run_fanout(
+            &mut self.data,
+            self.is_repl,
+            bound,
+            Some("unlock"),
+            |t| held(t) || rows.contains_key(t.hostname()),
+            |t| {
+                boxed(async move {
+                    let host = t.hostname().to_owned();
+                    if held(t) {
+                        let outcome = release_operation_lock(t, false).await;
+                        collected
+                            .lock()
+                            .unwrap()
+                            .insert(host.clone(), Some(outcome));
+                    }
+                    if let Some(row) = rows.get(&host)
+                        && tokio::time::timeout(limit, t.add_history(row))
+                            .await
+                            .is_err()
+                    {
+                        tracing::warn!(%host, "history row timed out");
+                    }
+                })
+            },
+        )
         .await;
     }
 
@@ -1242,6 +1284,18 @@ impl HostsGroup {
             boxed(async move { t.add_history(&fields).await })
         })
         .await;
+    }
+
+    /// Takes the history row each host was left owing by the aborted `dispatch`
+    /// ([`Target::note_unwritten_row`]), without the hosts whose link is down.
+    pub fn take_unwritten_rows(
+        &mut self,
+        dispatch: &CancellationToken,
+    ) -> BTreeMap<String, Vec<String>> {
+        self.data
+            .iter_mut()
+            .filter_map(|(host, t)| Some((host.clone(), t.take_unwritten_row(dispatch)?)))
+            .collect()
     }
 
     /// Records in the log of each of `hosts` that its later entries run on

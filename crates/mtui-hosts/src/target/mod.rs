@@ -60,6 +60,7 @@ use mtui_types::package::{Package, VersionCheck};
 use mtui_types::sanitize::one_line;
 use mtui_types::system::{System, SystemProduct};
 use mtui_types::url_redaction::{sanitize_text, sanitize_urls_in_text};
+use tokio_util::sync::CancellationToken;
 
 #[cfg(feature = "shell")]
 use crate::connection::ShellChannel;
@@ -182,6 +183,8 @@ pub struct Target {
     pool_release: CloseRelease,
     /// See [`missing_lock`](Self::missing_lock).
     missing_lock: Option<String>,
+    /// See [`note_unwritten_row`](Self::note_unwritten_row).
+    unwritten_row: Option<(CancellationToken, Vec<String>)>,
 }
 
 /// How far [`Target::close`] got with releasing one of this session's holds.
@@ -354,6 +357,7 @@ impl Target {
             lock_release: CloseRelease::Unfinished,
             pool_release: CloseRelease::Unfinished,
             missing_lock: None,
+            unwritten_row: None,
         }
     }
 
@@ -616,6 +620,24 @@ impl Target {
     /// Records or clears [`missing_lock`](Self::missing_lock).
     pub fn set_missing_lock(&mut self, why: Option<String>) {
         self.missing_lock = why;
+    }
+
+    /// Keeps the history row of the command being sent until a row is written, for
+    /// the clean-up after an abort that comes first. `dispatch` is the cancellation
+    /// token of the dispatch that sends it, which no other dispatch shares.
+    pub fn note_unwritten_row(&mut self, dispatch: CancellationToken, fields: Vec<String>) {
+        self.unwritten_row = Some((dispatch, fields));
+    }
+
+    /// Takes the row that `dispatch` [noted](Self::note_unwritten_row); `None` while
+    /// the link is down, as the command may still have been waiting for the reconnect.
+    pub(crate) fn take_unwritten_row(
+        &mut self,
+        dispatch: &CancellationToken,
+    ) -> Option<Vec<String>> {
+        let (_, row) = self.unwritten_row.take_if(|(by, _)| by == dispatch)?;
+        let up = self.connection.as_ref().is_some_and(|c| c.is_active());
+        up.then_some(row)
     }
 
     /// Whether a `kind` lock file this target created but could not write may
@@ -1341,6 +1363,8 @@ impl Target {
     /// Best-effort: a write failure (read-only or full remote fs, unconnected host) is
     /// logged and swallowed so a bookkeeping write never aborts the operation it records.
     pub async fn add_history(&mut self, fields: &[String]) {
+        // Before the write: an abort during it must not add the row again.
+        self.unwritten_row = None;
         if self.state != TargetState::Enabled {
             return;
         }
@@ -1480,6 +1504,7 @@ impl Target {
             self.prepared.clone(),
             self.applied.clone(),
             self.build_staged,
+            self.unwritten_row.clone(),
         );
         note(self);
         let sent = self.run(command).await;
@@ -1489,6 +1514,7 @@ impl Target {
                 self.prepared,
                 self.applied,
                 self.build_staged,
+                self.unwritten_row,
             ) = earlier;
         }
         sent
@@ -3916,6 +3942,54 @@ mod tests {
             handle.sftp_ops(),
             vec![MockSftpOp::Append(PathBuf::from("/var/log/mtui.log"))]
         );
+    }
+
+    fn update_row() -> Vec<String> {
+        history::op_fields(history::UPDATE, Some("S:M:1:2"), &["pkg-a".to_owned()])
+    }
+
+    #[tokio::test]
+    async fn a_row_is_owed_until_one_is_written_or_the_command_was_never_sent() {
+        for (conn, owed) in [
+            (MockConnection::new("h1"), Some(update_row())),
+            (MockConnection::new("h1").with_unsent("c"), None),
+        ] {
+            let mut t = enabled_with(conn);
+            let by = CancellationToken::new();
+            t.run_recorded("c", |t| t.note_unwritten_row(by.clone(), update_row()))
+                .await;
+            let other = CancellationToken::new();
+            assert_eq!(t.take_unwritten_row(&other), None, "another dispatch's");
+            assert_eq!(t.take_unwritten_row(&by), owed);
+            assert_eq!(t.take_unwritten_row(&by), None, "taken twice");
+        }
+
+        // The write is cut off, and may have landed.
+        let hung = MockConnection::new("h1").with_blocking_sftp_append(std::sync::Arc::default());
+        let mut t = enabled_with(hung);
+        let by = CancellationToken::new();
+        t.note_unwritten_row(by.clone(), update_row());
+        let row = update_row();
+        let write = t.add_history(&row);
+        tokio::time::timeout(std::time::Duration::from_millis(20), write)
+            .await
+            .expect_err("the write hangs");
+        assert_eq!(t.take_unwritten_row(&by), None);
+    }
+
+    /// Its command may still have been waiting for the reconnect.
+    #[tokio::test]
+    async fn a_host_whose_link_is_down_owes_no_row() {
+        let mut conn = MockConnection::new("h1");
+        conn.fire_and_forget("reboot").await.expect("link dropped");
+        let mut t = enabled_with(conn);
+        let by = CancellationToken::new();
+        t.note_unwritten_row(by.clone(), update_row());
+
+        assert_eq!(t.take_unwritten_row(&by), None);
+
+        t.reconnect(0, false).await.expect("back");
+        assert_eq!(t.take_unwritten_row(&by), None, "kept for a later abort");
     }
 
     #[tokio::test]

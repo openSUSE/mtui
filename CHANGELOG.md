@@ -1766,9 +1766,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   and `remove_host` now refuse on such a host and name the update; before,
   nothing said that it may be on the host. A host whose
   turn had not come, or that mtui could not reconnect to, is not recorded
-  (#1326). The abort still leaves no `update` row in the host's history, so a
-  later session is warned only of what earlier rows record, such as its
-  `prepare` (#1279).
+  (#1326). After such a cancel or a panic, the `update` row, as one of a failed
+  `update` reads, is now also written to the history of each host the patch was
+  sent to, so a later session is warned of it. It is best-effort: a host whose
+  link is down or that does not answer in time gets none, and neither does any
+  host after a server shutdown (#1279).
 - An `update`, `prepare`, `downgrade`, `install`, `uninstall`, `set_repo` or
   `remove_host` that is aborted mid-operation, by a `job_cancel` or a
   cancelled call past its grace, a panic or a server shutdown, no longer
