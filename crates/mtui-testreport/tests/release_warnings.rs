@@ -1,10 +1,11 @@
 //! What a teardown logs for each host whose locks it could not release.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use mtui_config::options::Config;
-use mtui_hosts::{HostArbiter, MockConnection, Target};
+use mtui_hosts::{CloseRelease, HostArbiter, MockConnection, Target};
 use mtui_testreport::{ObsReport, TestReport, Unattached};
 use mtui_types::enums::TargetState;
 
@@ -32,8 +33,8 @@ async fn unattached(conn: MockConnection) -> Unattached {
 }
 
 /// The hosts `report`'s release names, and the lines it logs for them.
-async fn release(report: &mut ObsReport) -> (Vec<String>, Vec<String>) {
-    let mut left = Vec::new();
+async fn release(report: &mut ObsReport) -> (BTreeMap<String, CloseRelease>, Vec<String>) {
+    let mut left = BTreeMap::new();
     let logs = capture_events_async(async {
         left = report.release_pool_claims(Duration::from_secs(5)).await;
     })
@@ -68,7 +69,11 @@ async fn a_failed_release_is_not_called_a_timeout() {
 
         let (left, lines) = release(&mut report).await;
 
-        assert_eq!(left, ["h1", "h2"], "contested: {contested}");
+        let expected = [
+            ("h1".to_owned(), CloseRelease::Attempted),
+            ("h2".to_owned(), CloseRelease::Unfinished),
+        ];
+        assert_eq!(left, expected.into(), "contested: {contested}");
         assert_eq!(
             lines,
             [
@@ -96,7 +101,8 @@ async fn a_host_with_a_failed_and_a_hung_release_is_named_once_as_out_of_time() 
 
         let (left, lines) = release(&mut report).await;
 
-        assert_eq!(left, ["h1"], "hung first: {hung_first}");
+        let expected = [("h1".to_owned(), CloseRelease::Unfinished)];
+        assert_eq!(left, expected.into(), "hung first: {hung_first}");
         assert_eq!(
             lines,
             ["remote lock release on h1 did not succeed within 5 seconds"],

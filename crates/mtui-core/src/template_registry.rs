@@ -57,8 +57,8 @@ fn remove_close_timeout() -> Duration {
 /// Best-effort diagnostics to log; removal always completes regardless.
 #[derive(Debug, Default)]
 pub struct RemoveReport {
-    /// Hosts whose lock release failed or did not finish in its budget.
-    pub(crate) release_unfinished: Vec<String>,
+    /// Hosts whose lock release failed or did not finish in its budget, and which.
+    pub(crate) release_unfinished: std::collections::BTreeMap<String, mtui_hosts::CloseRelease>,
     /// Hosts that failed to disconnect, as `(hostname, error)` pairs.
     pub(crate) failed: Vec<(String, String)>,
     /// Hosts still disconnecting when the close budget expired.
@@ -172,8 +172,8 @@ impl TemplateRegistry {
     /// itself; the close retries a hung release, so a removal can take three
     /// times the budget. Only then is the entry dropped and, if active, the
     /// pointer repointed, so a reader never sees a half-torn-down active report.
-    /// A no-op if `rrid` is absent. Returns the hosts whose release did not
-    /// finish, per-host failures and stragglers.
+    /// A no-op if `rrid` is absent. Returns the hosts whose release failed
+    /// or did not finish, per-host failures and stragglers.
     ///
     /// # Errors
     ///
@@ -545,7 +545,8 @@ pub(crate) mod tests {
                 .expect("not busy");
         assert!(!reg.contains("SUSE:Maintenance:1:1"), "removal completes");
         // Catches a zero budget: the healthy release is then named unfinished too.
-        assert_eq!(removed.release_unfinished, vec!["hung".to_owned()]);
+        let hung = ("hung".to_owned(), mtui_hosts::CloseRelease::Unfinished);
+        assert_eq!(removed.release_unfinished, [hung].into());
         assert!(good.is_closed(), "good: still closed");
         CLOSE_TIMEOUT_MS.store(u64::MAX, Ordering::SeqCst);
     }
@@ -574,7 +575,8 @@ pub(crate) mod tests {
             .collect();
 
         assert_eq!(logged, ["remote lock release on h1 failed"]);
-        assert_eq!(removed.release_unfinished, ["h1"]);
+        let h1 = ("h1".to_owned(), mtui_hosts::CloseRelease::Attempted);
+        assert_eq!(removed.release_unfinished, [h1].into());
         assert_eq!(removed.leftovers.keys().collect::<Vec<_>>(), ["h1"]);
     }
 

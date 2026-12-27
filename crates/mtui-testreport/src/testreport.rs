@@ -759,10 +759,10 @@ pub trait TestReport {
     ///
     /// The remote releases fan out concurrently under `budget`, so a host that
     /// stops answering costs at most `budget` and never holds up the others.
-    /// The in-process state is cleared regardless. Returns, sorted, the claimed
-    /// hosts whose release had not finished when the budget ran out and the
-    /// unattached ones that could not be released, failed or not finished, and
-    /// logs a warning for each that says which.
+    /// The in-process state is cleared regardless. Returns the claimed hosts
+    /// whose release had not finished when the budget ran out and the
+    /// unattached ones that could not be released, failed or not finished, each
+    /// with which it was, and logs a warning for each that says so.
     ///
     /// The hosts of [`TestReportBase::unattached`] are released and disconnected
     /// here, under the same budget, and never join the group: the caller may
@@ -771,7 +771,10 @@ pub trait TestReport {
     /// holds, which loses this report's operation lock only.
     ///
     /// Idempotent, and a no-op with no pool claims and no unattached hosts.
-    async fn release_pool_claims(&mut self, budget: std::time::Duration) -> Vec<String> {
+    async fn release_pool_claims(
+        &mut self,
+        budget: std::time::Duration,
+    ) -> BTreeMap<String, CloseRelease> {
         let base = self.base_mut();
         let mut waiting = Releasing::new(base);
         let contested = base.unlock_contested(budget);
@@ -817,7 +820,7 @@ pub trait TestReport {
         if let (Some(arbiter), Some(owner)) = (base.arbiter.as_ref(), base.owner.as_ref()) {
             arbiter.release_owner(owner);
         }
-        unfinished.into_keys().collect()
+        unfinished
     }
 
     /// Releases one host's in-process arbiter claim and prunes it from the
@@ -1920,7 +1923,7 @@ mod tests {
                 };
                 r.base_mut().unattached.push(host);
                 let left = r.release_pool_claims(Duration::from_secs(5)).await;
-                assert_eq!(left, Vec::<String>::new());
+                assert_eq!(left, BTreeMap::new());
             } else {
                 assert!(host.release().await);
             }
@@ -1950,7 +1953,7 @@ mod tests {
 
         let left = r.release_pool_claims(Duration::from_secs(5)).await;
 
-        assert_eq!(left, ["h1"]);
+        assert_eq!(left, unfinished(&["h1"]));
         assert_eq!(started.elapsed(), Duration::from_secs(5));
     }
 
@@ -1979,7 +1982,7 @@ mod tests {
 
         let left = r.release_pool_claims(Duration::from_secs(5)).await;
 
-        assert_eq!(left, ["h1", "h2", "h3"]);
+        assert_eq!(left.into_keys().collect::<Vec<_>>(), ["h1", "h2", "h3"]);
         assert_eq!(r.base().unattached.names(), ["h1", "h3"]);
     }
 
@@ -2032,7 +2035,7 @@ mod tests {
             let left = r.release_pool_claims(Duration::from_secs(5)).await;
 
             assert_eq!(conn.file_contents(OP), Some(line.into_bytes()), "{whose}");
-            assert_eq!(left, Vec::<String>::new(), "{whose} is not ours to finish");
+            assert_eq!(left, BTreeMap::new(), "{whose} is not ours to finish");
             assert_eq!(op_left(&r), Some(CloseRelease::TakenOver), "{whose}");
         }
 
@@ -2053,8 +2056,16 @@ mod tests {
         let left = r.release_pool_claims(Duration::from_secs(5)).await;
 
         assert_eq!(conn.file_contents(OP), Some(line), "a sibling's");
-        assert_eq!(left, Vec::<String>::new());
+        assert_eq!(left, BTreeMap::new());
         assert_eq!(op_left(&r), Some(CloseRelease::TakenOver));
+    }
+
+    /// What a release returns for `hosts` still open when its budget ran out.
+    fn unfinished(hosts: &[&str]) -> BTreeMap<String, CloseRelease> {
+        hosts
+            .iter()
+            .map(|h| ((*h).to_owned(), CloseRelease::Unfinished))
+            .collect()
     }
 
     /// Why the report's leftover lines call the operation lock on `h1` left.
@@ -2100,13 +2111,17 @@ mod tests {
             let mut r = contested(held);
             let left = r.release_pool_claims(Duration::from_secs(5)).await;
             if failing {
-                assert_eq!(left, ["h1"]);
+                assert_eq!(left.into_keys().collect::<Vec<_>>(), ["h1"]);
                 assert_eq!(op_left(&r), Some(CloseRelease::Attempted));
                 let mut r = contested(unwritten);
                 let left = r.release_pool_claims(Duration::from_secs(5)).await;
-                assert_eq!(left, ["h1"], "the file it could not write");
+                assert_eq!(
+                    left.into_keys().collect::<Vec<_>>(),
+                    ["h1"],
+                    "the file it could not write"
+                );
             } else {
-                assert_eq!(left, Vec::<String>::new());
+                assert_eq!(left, BTreeMap::new());
                 assert_eq!(op_left(&r), None);
             }
         }
@@ -2128,7 +2143,7 @@ mod tests {
 
         let left = r.release_pool_claims(Duration::from_secs(5)).await;
 
-        assert_eq!(left, ["h1"]);
+        assert_eq!(left.into_keys().collect::<Vec<_>>(), ["h1"]);
     }
 
     /// The reason of an earlier, failed release does not outlive a later one
@@ -2148,7 +2163,7 @@ mod tests {
 
         let left = r.release_pool_claims(Duration::from_secs(5)).await;
 
-        assert_eq!(left, ["h1"]);
+        assert_eq!(left, unfinished(&["h1"]));
         assert_eq!(op_left(&r), Some(CloseRelease::Unfinished));
     }
 
@@ -2211,7 +2226,7 @@ mod tests {
             let done = tokio::time::timeout(cut, teardown).await;
 
             assert_eq!(started.elapsed(), cut.min(Duration::from_secs(5)));
-            let named = (cut > Duration::from_secs(5)).then(|| vec!["h1".to_owned()]);
+            let named = (cut > Duration::from_secs(5)).then(|| unfinished(&["h1"]));
             assert_eq!(done.ok(), named);
             assert_eq!(r.base().unattached.names(), ["h1"]);
         }
@@ -2321,7 +2336,7 @@ mod tests {
             .insert("slot0".to_owned(), vec!["hung".to_owned()]);
         let mut r = MetaReport { base };
 
-        let unfinished = tokio::time::timeout(
+        let left = tokio::time::timeout(
             Duration::from_secs(5),
             r.release_pool_claims(Duration::from_millis(100)),
         )
@@ -2329,7 +2344,7 @@ mod tests {
         .expect("the release must end at its budget");
 
         // "elsewhere" is claimed but not in the group: never named.
-        assert_eq!(unfinished, vec!["hung".to_owned()]);
+        assert_eq!(left, unfinished(&["hung"]));
         assert!(
             healthy.file_contents(POOL_LOCK_PATH).is_none(),
             "healthy: the release itself removed the claim"
