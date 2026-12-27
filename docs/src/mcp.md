@@ -3356,9 +3356,9 @@ sibling template's — or another MCP session's — live hold on a shared refhos
 report it as released.
 
 The reply distinguishes: which hosts are now unlocked; which are still locked and
-by whom (check with `list_locks`; `unlock --force` releases the whole group of
-every loaded template); which release failed (check with `list_locks` and retry
-`unlock -t <host>` once the host is reachable); which hosts an unfinished
+by whom (check with `list_locks`; `unlock --force` without `-t` releases every
+enabled host of its template); which release failed (check with `list_locks` and
+retry `unlock -t <host>` once the host is reachable); which hosts an unfinished
 `add_host` or load left with a lock possibly written, which the next `add_host`
 or `unload` tries to release; and which hosts did not finish inside the release
 budget, whose lock state is therefore unknown (`lock state unknown on <hosts> of

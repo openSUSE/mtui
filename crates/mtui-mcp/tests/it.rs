@@ -42,3 +42,5 @@ mod stdio_roundtrip;
 mod tools_synthesis;
 #[path = "transfer_tools.rs"]
 mod transfer_tools;
+#[path = "unlock_force_scope.rs"]
+mod unlock_force_scope;

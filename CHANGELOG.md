@@ -1652,6 +1652,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   to retry `unlock -t <host>`, for each host named. It was to retry `unlock`,
   which acts on every enabled host of the template and so also removed the
   reservations and testing locks this session held on the others (#1322).
+- The reply to a forced `job_cancel`, and the error of a call that was aborted by
+  force, now say that `unlock --force` without `-t` releases every enabled host
+  of its template. They said the whole group of every loaded template, but the
+  call acts on one template unless `all_templates=true` is passed, is refused when
+  several are loaded and none is named, and skips disabled hosts (#1345).
 - A second Ctrl-C while a command runs now says that pool claims, not only
   operation locks, may remain on the update's hosts, and how to release them
   (`unlock -t <host> --pool`). Such an exit skips the teardown that releases

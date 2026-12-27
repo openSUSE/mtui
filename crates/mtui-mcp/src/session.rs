@@ -578,7 +578,7 @@ type HeldOutcomes = BTreeMap<String, Option<LockOutcome>>;
 
 /// Ends a clause whose remedy is a plain `unlock`.
 const RESERVATION_CAVEAT: &str = "; `unlock` also removes a reservation or testing lock, without \
-                                  `-t` on every host";
+                                  `-t` on every enabled host";
 
 /// What the post-abort operation-lock release
 /// ([`McpSession::unlock_after_abort`]) actually achieved: disjoint buckets
@@ -726,7 +726,7 @@ impl AbortUnlock {
 
 // The abort-path steer/scope pair lives with the shared renderer
 // (`mtui_hosts::ContendedSurface::Mcp`): markdown `list_locks`, and `--force`'s
-// per-template whole-group fan-out over every loaded template.
+// scope, the enabled hosts of one template.
 
 /// The shared parenthetical for a forced abort: the in-flight-host-operation
 /// caveat and (if any) the unlock verdict. It gives no length for the grace,
@@ -10456,7 +10456,7 @@ mod tests {
             "the contended arm must name the owner: {msg}"
         );
         assert!(
-            msg.contains("releases the whole group of every loaded template"),
+            msg.contains("releases every enabled host of its template"),
             "any --force offer must state its whole-group scope: {msg}"
         );
         assert!(msg.contains("unlock FAILED on host-broken1"), "got: {msg}");
@@ -10497,7 +10497,7 @@ mod tests {
                 "lock state unknown on hosts attached with no report loaded (release timed out); \
                  check with `list_locks` and release with `unlock -t <host>` while no template \
                  is loaded and no operation is running; `unlock` also removes a reservation or \
-                 testing lock, without `-t` on every host"
+                 testing lock, without `-t` on every enabled host"
             )
         );
     }
@@ -10623,7 +10623,9 @@ mod tests {
         );
         assert!(clause.contains("`list_locks`"), "got: {clause}");
         assert!(
-            clause.contains("`unlock --force` releases the whole group of every loaded template"),
+            clause.contains(
+                "`unlock --force` without `-t` releases every enabled host of its template"
+            ),
             "got: {clause}"
         );
     }
@@ -10647,8 +10649,8 @@ mod tests {
             summary.clause(),
             Some(format!(
                 "still locked: h1 (held by {} since then, possibly a live mtui; check with \
-                 `list_locks`; `unlock --force` releases the whole group of every loaded \
-                 template)",
+                 `list_locks`; `unlock --force` without `-t` releases every enabled host of \
+                 its template)",
                 hostile_inline_shown(80)
             ))
         );
@@ -10692,7 +10694,9 @@ mod tests {
         );
         assert!(
             clause
-                .matches("`unlock --force` releases the whole group of every loaded template")
+                .matches(
+                    "`unlock --force` without `-t` releases every enabled host of its template"
+                )
                 .count()
                 == 2,
             "each contended segment carries the whole-group scope: {clause}"
@@ -10726,7 +10730,9 @@ mod tests {
         );
         assert!(!clause.contains("possibly a live mtui"), "got: {clause}");
         assert!(
-            clause.contains("`unlock --force` releases the whole group of every loaded template"),
+            clause.contains(
+                "`unlock --force` without `-t` releases every enabled host of its template"
+            ),
             "got: {clause}"
         );
     }

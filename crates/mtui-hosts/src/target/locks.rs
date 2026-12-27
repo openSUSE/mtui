@@ -332,14 +332,14 @@ static NEXT_LOCK_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Which driving surface a contended line renders for.
 ///
-/// Owns the paired `list_locks` steer and `--force` whole-group scope so a call site
-/// cannot transpose them: the REPL's plain steer with its `-t`-scoped caveat, and the
-/// MCP abort path's markdown steer with its per-template fan-out.
+/// Owns the paired `list_locks` steer and `--force` scope so a call site cannot
+/// transpose them: the REPL's plain steer with its `-t`-scoped caveat, and the
+/// MCP abort path's markdown steer with its one-template scope.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContendedSurface {
     /// REPL (`lock`/`run`/`unlock`): plain `list_locks`, `-t`-scoped caveat.
     Repl,
-    /// MCP abort path: markdown `list_locks`, per-template whole-group scope.
+    /// MCP abort path: markdown `list_locks`, one-template scope.
     Mcp,
 }
 
@@ -354,7 +354,9 @@ impl ContendedSurface {
     fn scope_note(self) -> &'static str {
         match self {
             Self::Repl => " (unlock --force clears every selected host)",
-            Self::Mcp => "; `unlock --force` releases the whole group of every loaded template",
+            Self::Mcp => {
+                "; `unlock --force` without `-t` releases every enabled host of its template"
+            }
         }
     }
 }
@@ -2208,7 +2210,7 @@ mod tests {
     }
 
     /// The MCP markdown steer renders through the same split, keeping its
-    /// per-template whole-group scope (#544).
+    /// one-template scope (#544).
     #[test]
     fn contended_lock_reason_renders_the_markdown_scope() {
         let alice = LockOwner {
@@ -2223,7 +2225,9 @@ mod tests {
         for line in [&foreign, &mine, &unknown] {
             assert!(line.contains("`list_locks`"), "{line}");
             assert!(
-                line.contains("`unlock --force` releases the whole group of every loaded template"),
+                line.contains(
+                    "`unlock --force` without `-t` releases every enabled host of its template"
+                ),
                 "{line}"
             );
             assert!(
@@ -2268,7 +2272,9 @@ mod tests {
         );
         assert!(mcp.contains("check with `list_locks`"), "{mcp}");
         assert!(
-            mcp.contains("`unlock --force` releases the whole group of every loaded template"),
+            mcp.contains(
+                "`unlock --force` without `-t` releases every enabled host of its template"
+            ),
             "{mcp}"
         );
         assert!(!mcp.contains("clears every selected host"), "{mcp}");
