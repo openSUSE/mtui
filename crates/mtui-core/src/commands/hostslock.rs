@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use clap::{Arg, ArgAction, ArgMatches};
 use mtui_hosts::{ContendedSurface, LockOutcome, contended_lock_reason};
 
-use super::support::{add_hosts_arg, host_completion, select_hosts};
+use super::support::{add_hosts_arg, host_completion, named_disabled_line, select_hosts};
 use crate::command::{Command, Scope};
 use crate::error::{CommandError, CommandResult};
 use crate::session::Session;
@@ -56,8 +56,13 @@ impl Command for HostLock {
         let blank = given.as_ref().is_some_and(|c| c.trim().is_empty());
         let comment = given.unwrap_or_default();
         let session_user = session.config.session_user.clone();
+        let names: BTreeSet<String> = select_hosts(session.targets(), args, true)?
+            .into_iter()
+            .collect();
+        if let Some(line) = named_disabled_line(session.targets(), args) {
+            session.display.println(&line);
+        }
         let targets = session.targets_mut();
-        let names: BTreeSet<String> = select_hosts(targets, args, true)?.into_iter().collect();
         let outcomes = targets.lock(&comment, Some(&names)).await;
         // `Contended` is benign — another owner holds the lock — so only a real
         // transport error (`Failed`) fails the command.
@@ -297,6 +302,36 @@ mod tests {
             buf.contents()
         );
         assert!(c2.file_contents(TARGET_LOCK_PATH).is_none());
+    }
+
+    #[tokio::test]
+    async fn lock_names_a_disabled_host_given_with_t_and_leaves_it() {
+        for (argv, want) in [
+            (&["-t", "h2"][..], "skipped disabled: h2\n"),
+            (
+                &["-t", "h1", "-t", "h2"],
+                "skipped disabled: h2\nh1: locked\n",
+            ),
+        ] {
+            let c2 = MockConnection::new("h2");
+            let (mut session, buf) = session_with_targets(
+                "SUSE:Maintenance:1:1",
+                vec![
+                    Target::with_connection(
+                        "h1",
+                        TargetState::Enabled,
+                        Box::new(MockConnection::new("h1")),
+                    ),
+                    Target::with_connection("h2", TargetState::Disabled, Box::new(c2.clone())),
+                ],
+            );
+            HostLock
+                .call(&mut session, &matches(&HostLock, argv))
+                .await
+                .unwrap();
+            assert_eq!(buf.contents(), want, "{argv:?}");
+            assert!(c2.file_contents(TARGET_LOCK_PATH).is_none());
+        }
     }
 
     #[tokio::test]

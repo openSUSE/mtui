@@ -11,7 +11,7 @@ use mtui_hosts::{
 
 use super::support::{
     Connector, ProbeConfig, add_hosts_arg, host_completion, host_op_budget, hosts_arg,
-    resolve_inventory, select_hosts, ssh_target,
+    named_disabled_line, resolve_inventory, select_hosts, ssh_target,
 };
 use crate::command::{Command, Scope};
 use crate::error::{CommandError, CommandResult};
@@ -94,6 +94,10 @@ impl Command for HostsUnlock {
         let targets = session.targets_mut();
         let names = select_hosts(targets, args, true)?;
         let selected: BTreeSet<String> = names.iter().cloned().collect();
+        // Before the fan-out, so a call cut short still says it.
+        if let Some(line) = named_disabled_line(session.targets(), args) {
+            session.display.println(&line);
+        }
 
         if args.get_flag("pool") {
             // Reaches the same possibly-dead links as `unlock_force`, so it gets
@@ -953,6 +957,98 @@ mod tests {
             c2.file_contents(TARGET_LOCK_PATH).is_some(),
             "an unselected host's foreign lock must survive --force"
         );
+    }
+
+    /// A host with an operation lock and a pool claim of somebody else.
+    fn both_locked(host: &str) -> MockConnection {
+        foreign_lock(host).with_file(POOL_LOCK_PATH, foreign_pool_claim())
+    }
+
+    fn assert_untouched(conn: &MockConnection, argv: &[&str]) {
+        assert_eq!(
+            conn.file_contents(TARGET_LOCK_PATH),
+            Some(b"1700000000:otheruser:99999".to_vec()),
+            "{argv:?}"
+        );
+        assert_eq!(
+            conn.file_contents(POOL_LOCK_PATH),
+            Some(foreign_pool_claim()),
+            "{argv:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn unlock_names_the_disabled_hosts_given_with_t_and_leaves_them() {
+        let only = "skipped disabled: h2\n";
+        for (argv, want) in [
+            (&["-t", "h2"][..], only.to_owned()),
+            (&["-f", "-t", "h2"], only.to_owned()),
+            (&["-p", "-t", "h2"], only.to_owned()),
+            (&["-p", "-f", "-t", "h2"], only.to_owned()),
+            (
+                &["-f", "-t", "h3", "-t", "h2", "-t", "h2"],
+                "skipped disabled: h2, h3\n".to_owned(),
+            ),
+            (
+                &["-f", "-t", "h1", "-t", "h2"],
+                format!("{only}h1: unlocked\n"),
+            ),
+            (
+                &["-p", "-f", "-t", "h1", "-t", "h2"],
+                format!("{only}h1: pool claim removed\n"),
+            ),
+            // Not asked for by name, so not reported.
+            (&["-f"], "h1: unlocked\n".to_owned()),
+            (&["-f", "-t", "all"], "h1: unlocked\n".to_owned()),
+        ] {
+            let (c2, c3) = (both_locked("h2"), both_locked("h3"));
+            let off = |host: &str, conn: &MockConnection| {
+                Target::with_connection(host, TargetState::Disabled, Box::new(conn.clone()))
+            };
+            let (mut session, buf) = session_with_targets(
+                "SUSE:Maintenance:1:1",
+                vec![
+                    target("h1", both_locked("h1")),
+                    off("h2", &c2),
+                    off("h3", &c3),
+                ],
+            );
+            HostsUnlock
+                .call(&mut session, &matches(&HostsUnlock, argv))
+                .await
+                .unwrap();
+            assert_eq!(buf.contents(), want, "{argv:?}");
+            assert_untouched(&c2, argv);
+            assert_untouched(&c3, argv);
+        }
+    }
+
+    #[tokio::test]
+    async fn unlock_names_a_disabled_host_in_each_template_that_has_it() {
+        let (rrid, other) = ("SUSE:Maintenance:1:1", "SUSE:Maintenance:2:2");
+        let (mut session, buf) = session_with_hosts(rrid, &["h1"], "ok");
+        session
+            .templates
+            .add(testkit::fake_report(other, &["h1", "h2"], "ok"));
+        assert!(session.activate(other).is_active());
+        for host in ["h1", "h2"] {
+            session
+                .targets_mut()
+                .get_mut(host)
+                .unwrap()
+                .set_state(TargetState::Disabled);
+        }
+        let args = crate::engine::command_parser(&HostsUnlock)
+            .try_get_matches_from(["-f", "--all-templates", "-t", "h1"])
+            .unwrap();
+        HostsUnlock.run(&mut session, &args).await.unwrap();
+        let out = buf.contents();
+        let (first, second) = out.split_once(other).expect("a banner per template");
+        assert!(
+            first.contains("h1: unlocked\n") && !first.contains("disabled"),
+            "{out}"
+        );
+        assert!(second.ends_with("\nskipped disabled: h1\n"), "{out}");
     }
 
     #[tokio::test]

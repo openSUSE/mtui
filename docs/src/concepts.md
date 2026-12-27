@@ -242,8 +242,9 @@ Each connected host has a state, set with
 
 - **`enabled`** — runs all issued commands (the default).
 - **`disabled`** — `run` and `update` run no command on it, `list_history` and
-  `package_diff` name it as skipped, and `check_hosts` reports it as not
-  checked. The `reboot` command still reboots it.
+  `package_diff` name it as skipped, `lock` and `unlock` leave it alone and name
+  it when it was given with `-t` (`unlock --expired` still checks it), and
+  `check_hosts` reports it as not checked. The `reboot` command still reboots it.
 
 Commands designed to run in parallel (like [`run`](cli.md#run)) always fan out
 concurrently across enabled hosts.
@@ -747,7 +748,7 @@ removes your user's expired leases on the `-t` hosts, or on every refhost, and
 prints each line it removed as clean text, with a comment longer than 300
 characters cut. It leaves the ones this mtui process itself renews.
 
-By default, `lock`/`unlock` act on the whole active template's hosts; pass
+By default, `lock`/`unlock` act on every enabled host of the active template; pass
 `-t <host>` (repeatable) to scope either to a subset. Plain `unlock` releases
 only the operation lock **this session took**: a lock it never took — another
 user's, or a live sibling template's on a refhost shared inside the same
