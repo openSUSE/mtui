@@ -43,7 +43,8 @@ fn without_locale(command: &str) -> &str {
 
 /// Whether `command` is one of the removal guard's dry runs, which commit
 /// nothing and so stay out of the exported install logs. A `run` command counts
-/// with or without the `LC_ALL=C`.
+/// only without the `LC_ALL=C`: `run` quotes that word, so the host takes it for
+/// a command and runs no zypper.
 #[must_use]
 pub fn is_dry_run(command: &str) -> bool {
     let command = without_locale(command);
