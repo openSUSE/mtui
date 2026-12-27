@@ -1647,6 +1647,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- `unlock` and `lock` name the disabled hosts given with `-t` in a line
+  `skipped disabled: <hosts>`. They skip a disabled host, but said nothing, so
+  `unlock --force -t <host>` read as if the lock was gone while it was still
+  there. A skipped host does not fail the call, and without `-t` they still leave
+  disabled hosts out without a line. `unlock --expired`, which checks such a host
+  too, is unchanged (#1347). **MCP note:** no schema change.
 - When an operation lock does not release, the advice of `run`, `lock`,
   `set_repo`, `update`, `prepare`, `downgrade`, `install` and `uninstall` is now
   to retry `unlock -t <host>`, for each host named. It was to retry `unlock`,

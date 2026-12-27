@@ -1167,6 +1167,19 @@ pub(crate) fn select_hosts(
     select_names(group, args, enabled).map_err(|e| CommandError::Other(e.to_string()))
 }
 
+/// The line for the disabled hosts named with `-t`, which [`select_hosts`] with
+/// `enabled` drops; `None` when there is none.
+pub(crate) fn named_disabled_line(group: &HostsGroup, args: &ArgMatches) -> Option<String> {
+    let named = hosts_arg(args)?;
+    let disabled: Vec<&str> = group
+        .targets()
+        .filter(|t| t.state() == mtui_types::enums::TargetState::Disabled)
+        .map(mtui_hosts::Target::hostname)
+        .filter(|h| named.iter().any(|n| n == h))
+        .collect();
+    (!disabled.is_empty()).then(|| format!("skipped disabled: {}", disabled.join(", ")))
+}
+
 /// Builds a [`Command::PerHost`](mtui_hosts::Command) map that runs `command` on
 /// exactly `hosts`, leaving every other host in the group untouched.
 #[must_use]
