@@ -2,6 +2,7 @@
 
 use async_trait::async_trait;
 use clap::{Arg, ArgAction, ArgMatches};
+use mtui_hosts::CloseRelease;
 
 use crate::command::{Command, Scope};
 use crate::commands::support::{
@@ -163,9 +164,18 @@ fn summary(rrid: &str, removed: &RemoveReport) -> String {
         || !removed.failed.is_empty()
         || !removed.stragglers.is_empty()
     {
+        let unfinished = removed
+            .release_unfinished
+            .values()
+            .filter(|why| **why == CloseRelease::Unfinished)
+            .count();
+        msg.push_str(&format!(" ({unfinished} lock release unfinished, "));
+        let failed = removed.release_unfinished.len() - unfinished;
+        if failed > 0 {
+            msg.push_str(&format!("{failed} lock release failed, "));
+        }
         msg.push_str(&format!(
-            " ({} lock release unfinished, {} failed, {} still disconnecting)",
-            removed.release_unfinished.len(),
+            "{} failed, {} still disconnecting)",
             removed.failed.len(),
             removed.stragglers.len()
         ));
@@ -181,7 +191,7 @@ mod tests {
     #[test]
     fn summary_counts_an_unfinished_pool_claim_release() {
         let removed = RemoveReport {
-            release_unfinished: vec!["hung".to_owned()],
+            release_unfinished: [("hung".to_owned(), CloseRelease::Unfinished)].into(),
             ..RemoveReport::default()
         };
         assert_eq!(
@@ -209,7 +219,7 @@ mod tests {
     #[test]
     fn summary_keeps_each_count_in_its_own_slot() {
         let removed = RemoveReport {
-            release_unfinished: vec!["r1".to_owned()],
+            release_unfinished: [("r1".to_owned(), CloseRelease::Unfinished)].into(),
             failed: vec![
                 ("f1".to_owned(), "boom".to_owned()),
                 ("f2".to_owned(), "boom".to_owned()),
@@ -306,6 +316,55 @@ mod tests {
         assert!(
             arbiter.owner_of("unload-claim-h1").is_none(),
             "the unloaded report's arbiter claim is released"
+        );
+    }
+
+    /// Only a release cut off by its budget counts as unfinished.
+    #[tokio::test(start_paused = true)]
+    async fn unload_counts_a_failed_lock_release_apart_from_an_unfinished_one() {
+        use std::sync::atomic::Ordering;
+
+        use mtui_hosts::MockConnection;
+
+        use crate::commands::testkit::target_with;
+        use crate::template_registry::tests::{CLOSE_TIMEOUT_LOCK, CLOSE_TIMEOUT_MS};
+
+        let _budget = CLOSE_TIMEOUT_LOCK.lock().await;
+        CLOSE_TIMEOUT_MS.store(50, Ordering::SeqCst);
+        let mut replies = Vec::new();
+        for (failing, hung) in [(1, 0), (0, 1), (2, 1)] {
+            let (mut session, buf) = session_with_hosts("SUSE:Maintenance:1:1", &["h1"], "ok");
+            for i in 0..failing + hung {
+                let mut target = target_with(&format!("left{i}"), |c: MockConnection| {
+                    if i < failing {
+                        c.failing_sftp_remove()
+                    } else {
+                        c.with_blocking_sftp_remove(std::sync::Arc::default())
+                    }
+                });
+                target.lock("").await.expect("operation lock taken");
+                let left = mtui_testreport::Unattached {
+                    target,
+                    pool: false,
+                };
+                session.metadata_mut().base_mut().unattached.push(left);
+            }
+            let args = matches(&Unload, &["SUSE:Maintenance:1:1"]);
+            Unload.call(&mut session, &args).await.unwrap();
+            replies.push(buf.contents().lines().next().unwrap().to_owned());
+        }
+        CLOSE_TIMEOUT_MS.store(u64::MAX, Ordering::SeqCst);
+
+        assert_eq!(
+            replies,
+            [
+                "unloaded SUSE:Maintenance:1:1 (0 lock release unfinished, 1 lock release \
+                 failed, 0 failed, 0 still disconnecting)",
+                "unloaded SUSE:Maintenance:1:1 (1 lock release unfinished, 0 failed, 0 still \
+                 disconnecting)",
+                "unloaded SUSE:Maintenance:1:1 (1 lock release unfinished, 2 lock release \
+                 failed, 0 failed, 0 still disconnecting)",
+            ]
         );
     }
 
