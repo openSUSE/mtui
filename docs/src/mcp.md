@@ -3394,6 +3394,9 @@ session-level command — falls back to every loaded template and the hosts adde
 with `add_host`, the conservative reading for a dispatch that may have run
 across all of them.
 
+After the release on a host, the `update` row that an `update` aborted during its
+patch had not written yet is added to that host's [history](concepts.md), if the
+patch was sent there and the host answers in time; the reply does not mention it.
 Nothing else is done at the hosts. The remote command may still be running there;
 where it is a package transaction, the package manager's own system-wide lock
 keeps serialising it, but a `run` or `reboot` has no such second layer and the

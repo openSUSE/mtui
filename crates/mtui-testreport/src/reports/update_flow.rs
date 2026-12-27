@@ -3877,10 +3877,13 @@ async fn update_run_phase(
     let starts = targets.log_ends(&dispatched);
     let sent = epoch_secs();
     let earlier = applied_on(targets, &dispatched);
+    let row = history::op_fields(history::UPDATE, id, packages);
+    let dispatch = targets.cancel_token();
     let unsent = targets
         .run_recorded(commands, |t| {
             t.note_update_applied(id, packages, mtui_hosts::Applied::Partly);
             t.note_build_staged();
+            t.note_unwritten_row(dispatch.clone(), row.clone());
         })
         .await;
     note_inline_cleanup(targets, &dispatched);

@@ -140,6 +140,10 @@ pub(crate) const CANCEL_GRACE: Duration = Duration::from_secs(1);
 /// and the stale-lock reap are the backstop. Not a config key.
 pub(crate) const ABORT_UNLOCK_BUDGET: Duration = Duration::from_secs(5);
 
+/// How long the release after an abort waits for one host's history row, so a
+/// hung write leaves the next template's release most of [`ABORT_UNLOCK_BUDGET`].
+const ABORT_HISTORY_LIMIT: Duration = Duration::from_secs(1);
+
 /// Upper bound on the `wait_seconds` budget `job_status`/`job_result` will park
 /// on.
 ///
@@ -323,6 +327,8 @@ struct Stopped {
     ran: CallScope,
     /// The scope a release after its abort covers.
     unlock: CallScope,
+    /// The token its dispatch ran under.
+    cancel: CancellationToken,
     started: Instant,
     finished: Instant,
     queued_ms: u64,
@@ -769,6 +775,8 @@ pub(crate) fn forced_abort_note(unlocked: &AbortUnlock) -> String {
 #[derive(Default)]
 struct TemplateRelease {
     outcomes: StdMutex<HeldOutcomes>,
+    /// The release began, so `outcomes` has every host with a lock to release.
+    began: AtomicBool,
     /// The hosts an attach left out of the group with a lock possibly written.
     unattached: StdMutex<Vec<String>>,
     /// See [`AbortUnlock::unconfirmed`].
@@ -2985,7 +2993,7 @@ impl McpSession {
         }
         // Per-call output isolation: overlapping calls never share stdout.
         let call_buf = SharedBuf::with_limit(self.max_output_bytes);
-        let call_cancel = cancel.clone().unwrap_or_default();
+        let call_cancel = cancel.unwrap_or_default();
         // Taken *before* touching the session, so same-RRID and unscoped calls
         // serialise and canonical-session commands drain in-flight per-RRID work.
         let (lock, fork) = match self
@@ -3091,7 +3099,7 @@ impl McpSession {
                         std::mem::replace(&mut session.display, display_into(&call_buf));
                     // Installed unconditionally rather than swapped-and-restored, for
                     // the same self-healing reason as the scoped path above.
-                    session.set_cancel_token(cancel.clone().unwrap_or_default());
+                    session.set_cancel_token(call_cancel.clone());
                     let result = dispatch_argv(registry, &mut session, name, argv).await;
                     // Best-effort; skipped when the worker future is dropped
                     // mid-dispatch, which is what the install above heals.
@@ -3126,7 +3134,8 @@ impl McpSession {
                         Some(rrid) => CallScope::Templates(vec![rrid]),
                         None => scope,
                     };
-                    self.release_after_panic(&released, exclusive).await
+                    self.release_after_panic(&released, &call_cancel, exclusive)
+                        .await
                 }
             }
             Ok(_) => AbortUnlock::default(),
@@ -3297,7 +3306,7 @@ impl McpSession {
             .unwrap_or_default(),
         };
         ToolOutcome::Aborted(
-            self.unlock_unless_shut_down(&scope, ABORT_UNLOCK_BUDGET)
+            self.unlock_unless_shut_down(&scope, &token, ABORT_UNLOCK_BUDGET)
                 .await,
         )
     }
@@ -3869,7 +3878,7 @@ impl McpSession {
         let mut unlocked = AbortUnlock::default();
         if stopped.forced {
             unlocked = self
-                .unlock_unless_shut_down(&stopped.unlock, unlock_budget)
+                .unlock_unless_shut_down(&stopped.unlock, &stopped.cancel, unlock_budget)
                 .await;
         }
         // The worker writes no record for a claimed job, so this is the job's
@@ -3949,6 +3958,7 @@ impl McpSession {
             command: j.command.clone(),
             ran: ran_scope(&j.dispatched),
             unlock: unlock_scope(&j.dispatched, &j.scope),
+            cancel: j.cancel.clone(),
             started: j.started,
             finished: j.finished.expect("settled above"),
             // Read once the worker is gone, so a wait it was still in counts.
@@ -3960,11 +3970,16 @@ impl McpSession {
     /// [`unlock_after_abort`](Self::unlock_after_abort), given up the moment a
     /// shutdown begins: its teardown needs the holds this pass has, and
     /// releases every lock and claim itself.
-    async fn unlock_unless_shut_down(&self, scope: &CallScope, budget: Duration) -> AbortUnlock {
+    async fn unlock_unless_shut_down(
+        &self,
+        scope: &CallScope,
+        dispatch: &CancellationToken,
+        budget: Duration,
+    ) -> AbortUnlock {
         tokio::select! {
             biased;
             () = self.shutdown.cancelled() => AbortUnlock::default(),
-            unlocked = self.unlock_after_abort(scope, budget) => unlocked,
+            unlocked = self.unlock_after_abort(scope, dispatch, budget) => unlocked,
         }
     }
 
@@ -3980,9 +3995,18 @@ impl McpSession {
     /// unknown rather than waited out. The sentinel is capped at one group's
     /// equal share of what the preamble left, so neither side starves the other.
     /// Per template it only releases the group's own held locks — no
-    /// disconnect, no pool release, no history row.
-    async fn unlock_after_abort(&self, scope: &CallScope, budget: Duration) -> AbortUnlock {
-        self.release_own_locks(scope, budget, Holds::Retake).await
+    /// disconnect, no pool release — and then writes, best-effort, the history
+    /// row the aborted `update` still owes. `dispatch` is the token the aborted
+    /// dispatch ran under: a row that another one owes is not written, as it would
+    /// be dated later than its patch.
+    async fn unlock_after_abort(
+        &self,
+        scope: &CallScope,
+        dispatch: &CancellationToken,
+        budget: Duration,
+    ) -> AbortUnlock {
+        self.release_own_locks(scope, dispatch, budget, Holds::Retake)
+            .await
     }
 
     /// The forced-abort release for a dispatch that panicked, run under the
@@ -3990,11 +4014,16 @@ impl McpSession {
     ///
     /// Only an exclusive hold covers the unscoped fallback; a scoped one covers
     /// its own template, and a session-level one no template at all.
-    async fn release_after_panic(&self, scope: &CallScope, exclusive: bool) -> AbortUnlock {
+    async fn release_after_panic(
+        &self,
+        scope: &CallScope,
+        dispatch: &CancellationToken,
+        exclusive: bool,
+    ) -> AbortUnlock {
         if !exclusive && !matches!(scope, CallScope::Templates(_)) {
             return AbortUnlock::default();
         }
-        self.release_own_locks(scope, ABORT_UNLOCK_BUDGET, Holds::Held)
+        self.release_own_locks(scope, dispatch, ABORT_UNLOCK_BUDGET, Holds::Held)
             .await
     }
 
@@ -4003,6 +4032,7 @@ impl McpSession {
     async fn release_own_locks(
         &self,
         scope: &CallScope,
+        dispatch: &CancellationToken,
         budget: Duration,
         holds: Holds,
     ) -> AbortUnlock {
@@ -4100,8 +4130,8 @@ impl McpSession {
             let release = TemplateRelease::default();
             let unlock = async {
                 match holds {
-                    Holds::Retake => self.unlock_template(&rrid, &release).await,
-                    Holds::Held => self.unlock_template_held(&rrid, &release).await,
+                    Holds::Retake => self.unlock_template(&rrid, dispatch, &release).await,
+                    Holds::Held => self.unlock_template_held(&rrid, dispatch, &release).await,
                 }
             };
             let timed_out = tokio::time::timeout(left, unlock).await.is_err();
@@ -4117,7 +4147,9 @@ impl McpSession {
             summary
                 .unconfirmed
                 .append(&mut lock_unpoisoned(&release.unconfirmed));
-            if timed_out {
+            // Otherwise only history rows were cut off.
+            let in_doubt = !open.is_empty() || !release.began.load(Ordering::Relaxed);
+            if timed_out && in_doubt {
                 tracing::warn!(rrid = %rrid, ?open, ?budget, "post-abort unlock timed out");
                 summary.unknown.push((rrid, open));
             }
@@ -4132,8 +4164,9 @@ impl McpSession {
         summary
     }
 
-    /// Releases one template's own held operation locks, taking the same holds a
-    /// dispatch on it would.
+    /// Releases one template's own held operation locks and writes the history
+    /// rows `dispatch` still owes there, taking the same holds a dispatch on it
+    /// would.
     ///
     /// The gate-shared + per-RRID hold is what makes locking the report entry
     /// safe: [`Session::activate`] claims an entry with a *non-blocking*
@@ -4145,18 +4178,28 @@ impl McpSession {
     /// They shut out a same-RRID dispatch and any exclusive one, which is all
     /// this pass needs, but they are not a crate-wide guarantee:
     /// `close_with_timeout` locks entries gate-free.
-    async fn unlock_template(&self, rrid: &str, release: &TemplateRelease) {
+    async fn unlock_template(
+        &self,
+        rrid: &str,
+        dispatch: &CancellationToken,
+        release: &TemplateRelease,
+    ) {
         // The holds `command_lock` takes, in its order, and only one rrid lock
         // at a time, so this cannot deadlock against a concurrent dispatch.
         let _holds = Caller::current_or("job_cancel")
             .scope(self.release_lock(rrid))
             .await;
-        self.unlock_template_held(rrid, release).await;
+        self.unlock_template_held(rrid, dispatch, release).await;
     }
 
     /// [`unlock_template`](Self::unlock_template) under holds the caller
     /// already took.
-    async fn unlock_template_held(&self, rrid: &str, release: &TemplateRelease) {
+    async fn unlock_template_held(
+        &self,
+        rrid: &str,
+        dispatch: &CancellationToken,
+        release: &TemplateRelease,
+    ) {
         // The preamble already dropped any guard the aborted dispatch left.
         let entry = self.session.lock().await.templates.handle(rrid);
         // Unloaded since the job was minted: nothing of ours to release.
@@ -4177,7 +4220,12 @@ impl McpSession {
             // later aborted call did not attach it.
             target.set_missing_lock(None);
         }
-        targets.unlock_held(&release.outcomes).await;
+        // Before the release, which redials a link that is down.
+        let rows = targets.take_unwritten_rows(dispatch);
+        release.began.store(true, Ordering::Relaxed);
+        targets
+            .unlock_held_with_rows(&release.outcomes, &rows, ABORT_HISTORY_LIMIT)
+            .await;
     }
 
     /// Look up a job record by id, or the refusal naming why it is not here:
@@ -9173,6 +9221,7 @@ mod tests {
         let summary = sess
             .unlock_after_abort(
                 &CallScope::Unloaded("SUSE:SLFO:1.2:5".to_owned()),
+                &CancellationToken::new(),
                 Duration::from_secs(5),
             )
             .await;
@@ -9180,7 +9229,11 @@ mod tests {
         assert!(still_locked(&mock) && !saw_unlock(&mock));
 
         let summary = sess
-            .unlock_after_abort(&CallScope::None, Duration::from_secs(5))
+            .unlock_after_abort(
+                &CallScope::None,
+                &CancellationToken::new(),
+                Duration::from_secs(5),
+            )
             .await;
         assert_eq!(
             summary.unlocked,
@@ -9264,6 +9317,7 @@ mod tests {
         let summary = sess
             .unlock_after_abort(
                 &CallScope::Templates(vec![LOCK_RRID_A.to_owned()]),
+                &CancellationToken::new(),
                 ABORT_UNLOCK_BUDGET,
             )
             .await;
@@ -9391,9 +9445,11 @@ mod tests {
             let started = tokio::time::Instant::now();
 
             let summary = if panicked {
-                sess.release_after_panic(&scope, false).await
+                sess.release_after_panic(&scope, &CancellationToken::new(), false)
+                    .await
             } else {
-                sess.unlock_after_abort(&scope, ABORT_UNLOCK_BUDGET).await
+                sess.unlock_after_abort(&scope, &CancellationToken::new(), ABORT_UNLOCK_BUDGET)
+                    .await
             };
 
             assert_eq!(started.elapsed(), ABORT_UNLOCK_BUDGET, "{panicked}");
@@ -9432,12 +9488,20 @@ mod tests {
             guard.templates.add(Box::new(report));
         }
         let scope = CallScope::Templates(vec![LOCK_RRID_A.to_owned()]);
-        let note = forced_abort_note(&sess.unlock_after_abort(&scope, ABORT_UNLOCK_BUDGET).await);
+        let note = forced_abort_note(
+            &sess
+                .unlock_after_abort(&scope, &CancellationToken::new(), ABORT_UNLOCK_BUDGET)
+                .await,
+        );
         assert!(
             note.contains("lock state unknown on hanging of "),
             "fixture: {note}"
         );
-        let later = forced_abort_note(&sess.unlock_after_abort(&scope, ABORT_UNLOCK_BUDGET).await);
+        let later = forced_abort_note(
+            &sess
+                .unlock_after_abort(&scope, &CancellationToken::new(), ABORT_UNLOCK_BUDGET)
+                .await,
+        );
         assert!(!later.contains("attached without"), "{later}");
         note
     }
@@ -9494,7 +9558,11 @@ mod tests {
         }
 
         let summary = sess
-            .unlock_after_abort(&CallScope::NothingLoaded, ABORT_UNLOCK_BUDGET)
+            .unlock_after_abort(
+                &CallScope::NothingLoaded,
+                &CancellationToken::new(),
+                ABORT_UNLOCK_BUDGET,
+            )
             .await;
 
         assert_only_the_hanging_host_is_unknown(
@@ -9525,7 +9593,11 @@ mod tests {
         let _busy = entry.expect("loaded").lock_owned().await;
 
         let scope = CallScope::Templates(vec![LOCK_RRID_A.to_owned(), LOCK_RRID_B.to_owned()]);
-        let note = forced_abort_note(&sess.unlock_after_abort(&scope, ABORT_UNLOCK_BUDGET).await);
+        let note = forced_abort_note(
+            &sess
+                .unlock_after_abort(&scope, &CancellationToken::new(), ABORT_UNLOCK_BUDGET)
+                .await,
+        );
 
         assert_only_the_hanging_host_is_unknown(
             &note,
@@ -9565,7 +9637,9 @@ mod tests {
         }
 
         let scope = CallScope::Templates(vec![LOCK_RRID_A.to_owned(), LOCK_RRID_B.to_owned()]);
-        let summary = sess.unlock_after_abort(&scope, ABORT_UNLOCK_BUDGET).await;
+        let summary = sess
+            .unlock_after_abort(&scope, &CancellationToken::new(), ABORT_UNLOCK_BUDGET)
+            .await;
 
         let note = forced_abort_note(&summary);
         assert!(
@@ -9740,6 +9814,535 @@ mod tests {
         let mut registry = register_all();
         registry.register(Arc::new(UnscopedLockAndPark));
         Arc::new(registry)
+    }
+
+    const HISTORY_LOG: &str = "/var/log/mtui.log";
+
+    /// The rows of `mock`'s history file, without their timestamps and user.
+    fn history_rows(mock: &MockConnection) -> Vec<String> {
+        String::from_utf8(mock.file_contents(HISTORY_LOG).unwrap_or_default())
+            .expect("utf-8")
+            .lines()
+            .map(|l| l.splitn(3, ':').nth(2).expect("a row").to_owned())
+            .collect()
+    }
+
+    /// A session with [`LOCK_RRID_A`] loaded on SLES 15 hosts over `mocks`, and
+    /// the id of an `update` job started on them.
+    async fn started_update(
+        registry: &Arc<Registry>,
+        mocks: &[(&str, MockConnection)],
+    ) -> (Arc<McpSession>, String) {
+        let sess = McpSession::new(test_config());
+        let job = started_update_on(&sess, registry, mocks).await;
+        (sess, job)
+    }
+
+    /// [`started_update`] on a session of the caller's.
+    async fn started_update_on(
+        sess: &Arc<McpSession>,
+        registry: &Arc<Registry>,
+        mocks: &[(&str, MockConnection)],
+    ) -> String {
+        use mtui_testreport::TestReport;
+        use mtui_types::system::{System, SystemProduct};
+
+        let product = || SystemProduct::new("SLES", "15.5", "x86_64");
+        let targets = mocks
+            .iter()
+            .map(|(name, mock)| {
+                let state = mtui_types::enums::TargetState::Enabled;
+                let mut t =
+                    mtui_hosts::Target::with_connection(*name, state, Box::new(mock.clone()));
+                t.set_system(System::new(product(), Default::default(), false), false);
+                t
+            })
+            .collect();
+        {
+            let mut guard = sess.session().lock().await;
+            let mut report = report_on(guard.config.clone(), LOCK_RRID_A, targets);
+            let base = report.base_mut();
+            let version = ("pkg-a".to_owned(), "2.0-1".to_owned());
+            base.packages
+                .insert("SLES:15".to_owned(), [version].into_iter().collect());
+            base.update_repos
+                .insert(product(), "https://example/repo".to_owned());
+            guard.templates.add(Box::new(report));
+        }
+        let argv = [
+            "-T",
+            LOCK_RRID_A,
+            "--noprepare",
+            "--allow-removal",
+            "--allow-unassigned",
+        ];
+        sess.start_job(
+            Arc::clone(registry),
+            "update",
+            argv.map(str::to_owned).to_vec(),
+        )
+        .expect("update started")
+    }
+
+    async fn sent(host: &MockConnection, command: &str) {
+        while !host.commands().iter().any(|c| c == command) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// Cancels `job` while the session is busy, so that its release is skipped.
+    async fn cancel_without_release(sess: &Arc<McpSession>, job: &str) {
+        let _busy = sess.session().lock().await;
+        let reply = sess
+            .job_cancel_with_budget(job, Duration::from_millis(50))
+            .await
+            .expect("cancelled");
+        assert!(reply.contains("the session was busy"), "fixture: {reply}");
+    }
+
+    fn plain_host(name: &str) -> MockConnection {
+        MockConnection::new(name).with_default(mtui_types::hostlog::CommandLog::new(
+            "",
+            "pkg-a = 1.0-1\n",
+            "",
+            0,
+            0,
+        ))
+    }
+
+    /// The patch command an `update` sends, and its host after it completed.
+    async fn completed_update(
+        registry: &Arc<Registry>,
+    ) -> (String, MockConnection, Arc<McpSession>) {
+        let mock = plain_host("h1");
+        let (sess, job) = started_update(registry, &[("h1", mock.clone())]).await;
+        let done = sess.job_result_wait(&job, Duration::from_secs(60)).await;
+        let patch = mock
+            .commands()
+            .into_iter()
+            .find(|c| c.contains("zypper") && c.contains("patch"));
+        (patch.unwrap_or_else(|| panic!("{done:?}")), mock, sess)
+    }
+
+    /// The patch still runs on h1 and is done on h2; h3 never got it.
+    #[tokio::test(start_paused = true)]
+    #[serial_test::serial(osc_config_env)]
+    async fn an_update_aborted_during_its_patch_leaves_its_history_row() {
+        let _oscrc = mtui_core::test_support::NoOscrc::set();
+        let registry = Arc::new(register_all());
+        let (patch, _, _) = completed_update(&registry).await;
+        let running = plain_host("h1").with_blocking_command(patch.clone(), Arc::default());
+        let done = plain_host("h2");
+        let unsent = plain_host("h3").with_unsent(patch.clone());
+        let mocks = [
+            ("h1", running.clone()),
+            ("h2", done.clone()),
+            ("h3", unsent.clone()),
+        ];
+        let (sess, job) = started_update(&registry, &mocks).await;
+        while !(running.commands().contains(&patch) && done.commands().contains(&patch)) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(history_rows(&done).is_empty(), "fixture: written early");
+
+        let reply = sess.job_cancel(&job).await.expect("cancelled");
+
+        assert!(reply.contains("forced abort"), "{reply}");
+        assert!(reply.contains("unlocked: h1, h2, h3"), "{reply}");
+        for host in [&running, &done] {
+            assert!(!still_locked(host));
+            assert_eq!(history_rows(host), [format!("update:{LOCK_RRID_A}:pkg-a")]);
+        }
+        assert_eq!(history_rows(&unsent), [""; 0]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[serial_test::serial(osc_config_env)]
+    async fn an_abort_after_an_update_does_not_repeat_its_history_row() {
+        let _oscrc = mtui_core::test_support::NoOscrc::set();
+        let (_, host, sess) = completed_update(&Arc::new(register_all())).await;
+        let row = [format!("update:{LOCK_RRID_A}:pkg-a")];
+        assert_eq!(history_rows(&host), row);
+
+        let scope = CallScope::Templates(vec![LOCK_RRID_A.to_owned()]);
+        let job = lock_unpoisoned(&sess.jobs).values().next().cloned();
+        let by = lock_unpoisoned(&job.expect("the update")).cancel.clone();
+        sess.unlock_after_abort(&scope, &by, ABORT_UNLOCK_BUDGET)
+            .await;
+
+        assert_eq!(history_rows(&host), row);
+    }
+
+    fn owed_row() -> Vec<String> {
+        vec!["update".to_owned(), "pkg-a".to_owned()]
+    }
+
+    /// A locked host the aborted `update` dispatch `by` left owing its history row.
+    async fn owing_host(
+        name: &str,
+        conn: MockConnection,
+        by: &CancellationToken,
+    ) -> mtui_hosts::Target {
+        let mut target = locked_host(name, conn).await;
+        target.note_unwritten_row(by.clone(), owed_row());
+        target
+    }
+
+    /// [`owing_host`] without a lock.
+    fn owing_unlocked_host(
+        name: &str,
+        conn: MockConnection,
+        by: &CancellationToken,
+    ) -> mtui_hosts::Target {
+        let state = mtui_types::enums::TargetState::Enabled;
+        let mut target = mtui_hosts::Target::with_connection(name, state, Box::new(conn));
+        target.note_unwritten_row(by.clone(), owed_row());
+        target
+    }
+
+    /// The write hangs on one host: its lock and every other one are released,
+    /// also when the budget ends during the write or `max_parallel` is 1.
+    #[tokio::test(start_paused = true)]
+    async fn a_hanging_history_write_holds_up_no_lock_release() {
+        use mtui_testreport::TestReport;
+
+        let by = CancellationToken::new();
+        let cut = ABORT_HISTORY_LIMIT / 2;
+        for (budget, took, two, max_parallel) in [
+            (ABORT_UNLOCK_BUDGET, ABORT_HISTORY_LIMIT, true, 0),
+            (cut, cut, false, 0),
+            (cut, cut, false, 1),
+        ] {
+            let hung = MockConnection::new("hung").with_blocking_sftp_append(Arc::default());
+            let (next, beta) = (MockConnection::new("next"), MockConnection::new("beta"));
+            let sess = McpSession::new(Config::default());
+            let mut scope = vec![LOCK_RRID_A.to_owned()];
+            {
+                let mut guard = sess.session().lock().await;
+                let targets = vec![
+                    owing_host("hung", hung.clone(), &by).await,
+                    owing_host("next", next.clone(), &by).await,
+                ];
+                let mut report = report_on(guard.config.clone(), LOCK_RRID_A, targets);
+                report.base_mut().targets.set_max_parallel(max_parallel);
+                guard.templates.add(Box::new(report));
+                if two {
+                    let targets = vec![locked_host("beta", beta.clone()).await];
+                    let report = report_on(guard.config.clone(), LOCK_RRID_B, targets);
+                    guard.templates.add(Box::new(report));
+                    scope.push(LOCK_RRID_B.to_owned());
+                }
+            }
+            let started = tokio::time::Instant::now();
+
+            let summary = sess
+                .unlock_after_abort(&CallScope::Templates(scope), &by, budget)
+                .await;
+
+            assert_eq!(started.elapsed(), took);
+            let unlocked = if two {
+                "hung, next, beta"
+            } else {
+                "hung, next"
+            };
+            assert_eq!(
+                summary.clause(),
+                Some(format!("unlocked: {unlocked}")),
+                "{summary:?}"
+            );
+            assert!(![&hung, &next, &beta].into_iter().any(still_locked));
+            assert_eq!(history_rows(&next), ["update:pkg-a"]);
+        }
+    }
+
+    /// A host whose release hangs costs no other host its row, held lock or not.
+    #[tokio::test(start_paused = true)]
+    async fn a_hanging_release_costs_no_other_host_its_history_row() {
+        let by = CancellationToken::new();
+        let hung = MockConnection::new("h1").with_blocking_sftp_remove(Arc::default());
+        let (locked, bare) = (MockConnection::new("h2"), MockConnection::new("h3"));
+        let sess = McpSession::new(Config::default());
+        {
+            let mut guard = sess.session().lock().await;
+            let targets = vec![
+                owing_host("h1", hung.clone(), &by).await,
+                owing_host("h2", locked.clone(), &by).await,
+                owing_unlocked_host("h3", bare.clone(), &by),
+            ];
+            let report = report_on(guard.config.clone(), LOCK_RRID_A, targets);
+            guard.templates.add(Box::new(report));
+        }
+
+        let scope = CallScope::Templates(vec![LOCK_RRID_A.to_owned()]);
+        let summary = sess
+            .unlock_after_abort(&scope, &by, ABORT_UNLOCK_BUDGET)
+            .await;
+
+        assert_eq!(summary.unlocked, ["h2"], "{summary:?}");
+        let unknown = [(LOCK_RRID_A.to_owned(), vec!["h1".to_owned()])];
+        assert_eq!(summary.unknown, unknown, "{summary:?}");
+        for host in [&locked, &bare] {
+            assert_eq!(history_rows(host), ["update:pkg-a"]);
+        }
+        assert_eq!(history_rows(&hung), [""; 0]);
+    }
+
+    #[tokio::test]
+    async fn a_release_after_a_panic_writes_the_owed_history_row() {
+        let by = CancellationToken::new();
+        let conn = MockConnection::new("h1");
+        let sess = McpSession::new(Config::default());
+        {
+            let mut guard = sess.session().lock().await;
+            let targets = vec![owing_host("h1", conn.clone(), &by).await];
+            let report = report_on(guard.config.clone(), LOCK_RRID_A, targets);
+            guard.templates.add(Box::new(report));
+        }
+
+        let scope = CallScope::Templates(vec![LOCK_RRID_A.to_owned()]);
+        let summary = sess.release_after_panic(&scope, &by, false).await;
+
+        assert_eq!(summary.unlocked, ["h1"], "{summary:?}");
+        assert_eq!(history_rows(&conn), ["update:pkg-a"]);
+    }
+
+    /// Leaves its hosts owing a history row, then panics or parks for good.
+    struct OweAndEnd {
+        panics: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl mtui_core::Command for OweAndEnd {
+        fn name(&self) -> &'static str {
+            "owe_and_end_probe"
+        }
+        fn scope(&self) -> mtui_core::Scope {
+            mtui_core::Scope::Fanout
+        }
+        async fn call(
+            &self,
+            session: &mut Session,
+            _args: &clap::ArgMatches,
+        ) -> mtui_core::CommandResult {
+            let targets = session.targets_mut();
+            let by = targets.cancel_token();
+            for target in targets.targets_mut() {
+                target.note_unwritten_row(by.clone(), owed_row());
+            }
+            targets.lock("", None).await;
+            assert!(!self.panics, "{PANIC_MARKER} owing a row");
+            tokio::time::sleep(Duration::from_secs(600)).await;
+            Ok(())
+        }
+    }
+
+    /// A panicked call and a client-cancelled one, on the scoped path and on the
+    /// exclusive one, whose release also visits a template with an older row.
+    #[tokio::test(start_paused = true)]
+    async fn a_cut_off_call_writes_the_row_it_owes_and_no_older_one() {
+        for (panics, scoped) in [(true, true), (true, false), (false, true), (false, false)] {
+            let (own, older) = (MockConnection::new("h1"), MockConnection::new("h2"));
+            let sess = session(test_config());
+            load_with_hosts(&sess, LOCK_RRID_A, &[("h1", own.clone())]).await;
+            {
+                let mut guard = sess.session().lock().await;
+                let targets =
+                    vec![owing_host("h2", older.clone(), &CancellationToken::new()).await];
+                let report = report_on(guard.config.clone(), LOCK_RRID_B, targets);
+                guard.templates.add(Box::new(report));
+            }
+            let registry = registry_with(OweAndEnd { panics });
+            let argv = if scoped {
+                vec!["-T".to_owned(), LOCK_RRID_A.to_owned()]
+            } else {
+                Vec::new()
+            };
+            let client_ct = CancellationToken::new();
+
+            if panics {
+                sess.run_command(&registry, "owe_and_end_probe", &argv)
+                    .await
+                    .expect_err("a panicked call fails");
+            } else {
+                let call = sess.run_command_client_cancellable(
+                    &registry,
+                    "owe_and_end_probe",
+                    &argv,
+                    None,
+                    DEFAULT_PROGRESS_INTERVAL,
+                    &client_ct,
+                    None,
+                );
+                let cancel = async {
+                    await_locked(&own, "h1").await;
+                    client_ct.cancel();
+                };
+                let (outcome, ()) = tokio::join!(call, cancel);
+                assert!(matches!(outcome, ToolOutcome::Aborted(_)), "fixture");
+            }
+
+            let case = format!("panics: {panics}, scoped: {scoped}");
+            assert_eq!(history_rows(&own), ["update:pkg-a"], "{case}");
+            assert_eq!(still_locked(&older), scoped, "fixture: {case}");
+            assert_eq!(history_rows(&older), [""; 0], "{case}");
+        }
+    }
+
+    /// The release after the `update` never got to its row; an unrelated abort
+    /// must not date it later than the patch.
+    #[tokio::test(start_paused = true)]
+    #[serial_test::serial(osc_config_env)]
+    async fn a_later_abort_does_not_write_the_row_an_earlier_release_missed() {
+        let _oscrc = mtui_core::test_support::NoOscrc::set();
+        let registry = Arc::new(register_all());
+        let (patch, _, _) = completed_update(&registry).await;
+        let host = plain_host("h1").with_run_delay(Duration::from_secs(3));
+        let (sess, job) = started_update(&registry, &[("h1", host.clone())]).await;
+        sent(&host, &patch).await;
+        cancel_without_release(&sess, &job).await;
+
+        let argv = ["-T", LOCK_RRID_A, "uptime"].map(str::to_owned).to_vec();
+        let job = sess
+            .start_job(Arc::clone(&registry), "run", argv)
+            .expect("run started");
+        sent(&host, "uptime").await;
+        let reply = sess.job_cancel(&job).await.expect("cancelled");
+
+        assert!(reply.contains("forced abort"), "fixture: {reply}");
+        assert_eq!(history_rows(&host), [""; 0]);
+    }
+
+    /// As above, but the later command never got to the template of the `update`.
+    #[tokio::test(start_paused = true)]
+    #[serial_test::serial(osc_config_env)]
+    async fn an_abort_before_the_updated_template_does_not_write_its_missed_row() {
+        let _oscrc = mtui_core::test_support::NoOscrc::set();
+        let registry = Arc::new(register_all());
+        let (patch, _, _) = completed_update(&registry).await;
+        let alpha = plain_host("h1").with_run_delay(Duration::from_secs(3));
+        let beta = plain_host("h2").with_run_delay(Duration::from_secs(3));
+        let sess = McpSession::new(test_config());
+        load_with_hosts(&sess, LOCK_RRID_B, &[("h2", beta.clone())]).await;
+        let job = started_update_on(&sess, &registry, &[("h1", alpha.clone())]).await;
+        sent(&alpha, &patch).await;
+        cancel_without_release(&sess, &job).await;
+
+        let argv = ["--all-templates", "uptime"].map(str::to_owned).to_vec();
+        let job = sess
+            .start_job(Arc::clone(&registry), "run", argv)
+            .expect("run started");
+        sent(&beta, "uptime").await;
+        assert!(!alpha.commands().iter().any(|c| c == "uptime"), "fixture");
+        let reply = sess.job_cancel(&job).await.expect("cancelled");
+
+        assert!(reply.contains("forced abort"), "fixture: {reply}");
+        assert_eq!(history_rows(&alpha), [""; 0]);
+    }
+
+    /// The queued command gets the template before the release does.
+    #[tokio::test(start_paused = true)]
+    #[serial_test::serial(osc_config_env)]
+    async fn a_command_queued_behind_an_aborted_update_does_not_cost_its_history_row() {
+        let _oscrc = mtui_core::test_support::NoOscrc::set();
+        let registry = Arc::new(register_all());
+        let (patch, _, _) = completed_update(&registry).await;
+        let host = plain_host("h1").with_blocking_command(patch.clone(), Arc::default());
+        let (sess, job) = started_update(&registry, &[("h1", host.clone())]).await;
+        sent(&host, &patch).await;
+        let argv = ["-T", LOCK_RRID_A, "uptime"].map(str::to_owned).to_vec();
+        let queued = sess
+            .start_job(Arc::clone(&registry), "run", argv)
+            .expect("run started");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert!(!host.commands().iter().any(|c| c == "uptime"), "fixture");
+
+        let reply = sess.job_cancel(&job).await.expect("cancelled");
+
+        assert!(reply.contains("forced abort"), "fixture: {reply}");
+        let ran = sess.job_result_wait(&queued, Duration::from_secs(60)).await;
+        assert!(ran.is_ok(), "fixture: {ran:?}");
+        sent(&host, "uptime").await;
+        assert_eq!(history_rows(&host), [format!("update:{LOCK_RRID_A}:pkg-a")]);
+    }
+
+    /// Two templates whose row write hangs leave the third its release. The budget
+    /// runs on the real clock, which stands still here, so the time is compared.
+    #[tokio::test(start_paused = true)]
+    async fn hung_history_writes_leave_a_later_template_its_release() {
+        let by = CancellationToken::new();
+        let sess = McpSession::new(Config::default());
+        let last = MockConnection::new("last");
+        let mut scope = Vec::new();
+        {
+            let mut guard = sess.session().lock().await;
+            for (rrid, name) in [(LOCK_RRID_A, "h1"), (LOCK_RRID_B, "h2")] {
+                let hung = MockConnection::new(name).with_blocking_sftp_append(Arc::default());
+                let targets = vec![owing_host(name, hung, &by).await];
+                let report = report_on(guard.config.clone(), rrid, targets);
+                guard.templates.add(Box::new(report));
+                scope.push(rrid.to_owned());
+            }
+            let rrid = "SUSE:Maintenance:3:1";
+            let targets = vec![locked_host("last", last.clone()).await];
+            let report = report_on(guard.config.clone(), rrid, targets);
+            guard.templates.add(Box::new(report));
+            scope.push(rrid.to_owned());
+        }
+
+        let started = tokio::time::Instant::now();
+        let summary = sess
+            .unlock_after_abort(&CallScope::Templates(scope), &by, ABORT_UNLOCK_BUDGET)
+            .await;
+
+        let took = started.elapsed();
+        assert!(took < ABORT_UNLOCK_BUDGET, "{took:?}");
+        assert_eq!(summary.unlocked, ["h1", "h2", "last"], "{summary:?}");
+        assert!(summary.unknown.is_empty(), "{summary:?}");
+        assert!(!still_locked(&last));
+    }
+
+    /// No lock was left to release, so none is in doubt.
+    #[tokio::test(start_paused = true)]
+    async fn a_budget_that_ends_in_a_history_write_leaves_no_lock_in_doubt() {
+        let by = CancellationToken::new();
+        let hung = MockConnection::new("h1").with_blocking_sftp_append(Arc::default());
+        let sess = McpSession::new(Config::default());
+        {
+            let mut guard = sess.session().lock().await;
+            let targets = vec![owing_unlocked_host("h1", hung, &by)];
+            let report = report_on(guard.config.clone(), LOCK_RRID_A, targets);
+            guard.templates.add(Box::new(report));
+        }
+
+        let scope = CallScope::Templates(vec![LOCK_RRID_A.to_owned()]);
+        let cut = ABORT_HISTORY_LIMIT / 2;
+        let started = tokio::time::Instant::now();
+        let summary = sess.unlock_after_abort(&scope, &by, cut).await;
+
+        assert_eq!(started.elapsed(), cut, "fixture: the write did not hang");
+        assert_eq!(summary.clause(), None, "{summary:?}");
+    }
+
+    /// The link was up at the abort, so the patch had been sent.
+    #[tokio::test]
+    async fn a_link_lost_during_the_release_does_not_cost_the_history_row() {
+        let by = CancellationToken::new();
+        let conn = MockConnection::new("h1").with_link_lost_on_open(TARGET_LOCK_PATH, 1);
+        let sess = McpSession::new(Config::default());
+        {
+            let mut guard = sess.session().lock().await;
+            let targets = vec![owing_host("h1", conn.clone(), &by).await];
+            let report = report_on(guard.config.clone(), LOCK_RRID_A, targets);
+            guard.templates.add(Box::new(report));
+        }
+
+        let scope = CallScope::Templates(vec![LOCK_RRID_A.to_owned()]);
+        let summary = sess
+            .unlock_after_abort(&scope, &by, ABORT_UNLOCK_BUDGET)
+            .await;
+
+        assert_eq!(summary.failed.len(), 1, "fixture: {summary:?}");
+        assert_eq!(history_rows(&conn), ["update:pkg-a"]);
     }
 
     /// `scope_argv` pins an unscoped argv and leaves an already-scoped one
@@ -14356,7 +14959,9 @@ mod tests {
         assert!(!still_locked(&beta));
         assert!(still_locked(&alpha), "released another call's template");
         let scope = CallScope::Templates(vec![LOCK_RRID_B.to_owned()]);
-        let later = sess.unlock_after_abort(&scope, ABORT_UNLOCK_BUDGET).await;
+        let later = sess
+            .unlock_after_abort(&scope, &CancellationToken::new(), ABORT_UNLOCK_BUDGET)
+            .await;
         assert_eq!(later.clause(), None);
     }
 

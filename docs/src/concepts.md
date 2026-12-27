@@ -661,14 +661,18 @@ command may have run, it still gets one if it answers by the time the row is
 written.
 
 An `update` row records that the command was sent, not how it ended: a failed
-`update` still opens an entry. It is written once the command has returned, so
-an `update` aborted while the patch ran leaves no row of its own, and a later
-session is warned only of what earlier rows record, such as its `prepare`. A
-`prepare` aborted while it installed leaves no row either. Nor can the row tell
-a dead session from a live one still testing on the host, so when a host
-records an open entry, mtui also reads its pool claim
-(`/var/lock/mtui-pool.lock`) and judges the entry's session by the claim of the
-same user and RRID:
+`update` still opens an entry. It is written once the command has returned on
+every host. When an `update` over MCP is cut off while the patch runs, by a
+`job_cancel` or a cancelled client call past its grace or by a panic, it is
+written on each host the patch was sent to, once that host's lock is released.
+That is best-effort: a host whose link is down, that is not released in time, or
+on which a queued command writes its own row first gets no row, and an `update`
+cut off by the end of its `mtui` or `mtui-mcp` process leaves none. A later
+session is then warned only of what earlier rows record, such as its `prepare`.
+A `prepare` aborted while it installed never leaves a row. Nor can the row tell
+a dead session from a live one still testing on the host, so when a host records
+an open entry, mtui also reads its pool claim (`/var/lock/mtui-pool.lock`) and
+judges the entry's session by the claim of the same user and RRID:
 
 - a live lease: `that session's pool claim was renewed <N> min ago, so it is
   likely still testing`;
