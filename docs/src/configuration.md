@@ -280,10 +280,10 @@ Remote-lock behaviour on target hosts, so concurrent testers can share a fleet.
 
 | Key | Type | Default | Meaning |
 |-----|------|---------|---------|
-| `reap_stale` | bool | `true` | On connect, force-remove a pre-existing operation lock older than `stale_age`, regardless of owner. |
-| `stale_age` | seconds | `86400` | Age beyond which an operation lock is stale and reapable. `0` disables reaping. |
-| `pool_reap_stale` | bool | `true` | On a pool claim attempt, force-remove a pre-existing pool claim older than `pool_stale_age`, regardless of owner. The only automatic recovery for a claim orphaned by an uncatchable exit (SIGKILL, an `mtui` panic, power loss). |
-| `pool_stale_age` | seconds | `86400` | Age beyond which a pool claim is stale and reapable. `0` disables pool-claim reaping. |
+| `reap_stale` | bool | `true` | On connect, and while `wait` queues for a busy lock, force-remove a pre-existing operation lock older than `stale_age`, whoever took it, unless its lease is live. With leasing on (`lease_age` not `0`), an expired lease of another mtui process of your user is removed whatever its age. See [Leases](concepts.md#leases). |
+| `stale_age` | seconds | `86400` | Age beyond which an operation lock is stale and reapable. `0` disables reaping by age. |
+| `pool_reap_stale` | bool | `true` | On a pool claim attempt, force-remove a pre-existing pool claim older than `pool_stale_age`, whoever took it, unless its lease is live. With leasing on (`lease_age` not `0`), an expired lease of another mtui process of your user is removed whatever its age. When `false`, this mtui removes no claim by itself: one orphaned by a killed mtui stays until your user claims the host for the same RRID again, someone unlocks it, the host reboots, or another mtui with this setting on reaps it. See [Leases](concepts.md#leases). |
+| `pool_stale_age` | seconds | `86400` | Age beyond which a pool claim is stale and reapable. `0` disables pool-claim reaping by age. |
 | `pi_autolock` | bool | `true` | When testing a Product Increment (PI), lock each refhost as it connects while the report is loaded, released on unload/quit. |
 | `wait` | seconds | `0` | Queueing budget for pool arbitration: `0` fails fast on a busy host. It also applies when an operation-lock create loses a race to another tester; a host already held by someone else when `install`/`update` probe it is refused at once. |
 | `wait_poll` | seconds (>0) | `15` | Poll interval while waiting for a busy lock to free. |

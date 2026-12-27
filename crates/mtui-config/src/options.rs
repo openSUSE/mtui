@@ -891,20 +891,25 @@ pub struct Config {
     pub lint_accepted_gap_arches: Vec<String>,
 
     // [lock]
-    /// On connect, force-remove a pre-existing remote lock older than
-    /// [`lock_stale_age`](Self::lock_stale_age) seconds regardless of owner.
+    /// On connect, and while [`lock_wait`](Self::lock_wait) queues for a busy lock,
+    /// force-remove a pre-existing remote lock older than
+    /// [`lock_stale_age`](Self::lock_stale_age) seconds regardless of owner, unless
+    /// its lease is live. Unless [`lock_lease_age`](Self::lock_lease_age) is `0`, an
+    /// expired lease of another process of the same user is removed whatever its age.
     pub lock_reap_stale: bool,
     /// Age (seconds) beyond which a remote lock is considered stale and reapable.
-    /// A non-positive value disables reaping.
+    /// A value of `0` disables reaping by age.
     pub lock_stale_age: u64,
     /// On a pool claim attempt, force-remove a pre-existing pool-claim lock older
-    /// than [`pool_stale_age`](Self::pool_stale_age) seconds regardless of owner:
-    /// the only automatic recovery for a claim orphaned by an uncatchable exit
-    /// (SIGKILL / panic / power loss), which otherwise stays held until a manual
-    /// `unlock -f -p`.
+    /// than [`pool_stale_age`](Self::pool_stale_age) seconds regardless of owner,
+    /// unless its lease is live. Unless [`lock_lease_age`](Self::lock_lease_age) is
+    /// `0`, an expired lease of another process of the same user is removed whatever
+    /// its age. When off, this process reaps no claim: one orphaned by an uncatchable
+    /// exit (SIGKILL / panic / power loss) stays held until its user claims for the
+    /// same RRID again, an `unlock` or a reboot removes it, or another process reaps it.
     pub pool_reap_stale: bool,
     /// Age (seconds) beyond which a pool-claim lock is considered stale and
-    /// reapable. A value of `0` disables pool-claim reaping.
+    /// reapable. A value of `0` disables pool-claim reaping by age.
     pub pool_stale_age: u64,
     /// When testing a Product Increment (PI), lock each reference host as it
     /// connects while the report is loaded, released on unload/quit.

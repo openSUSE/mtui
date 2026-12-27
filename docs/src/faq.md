@@ -86,7 +86,8 @@ also names each host whose lock was taken first and then did not release. Raise
 Naming a held host explicitly (`add_host -t`) is refused with the holder's
 RRID instead of attaching it, and a fresh remote claim blocks `-t` with no
 override on that template: have the holding template run
-`unlock --pool --force -t <host>`, or wait for the stale reap. If that template
+`unlock --pool --force -t <host>`, or, if that mtui is gone, wait for the stale
+reap. If that template
 is loaded in the same mtui process (another session of the same `mtui-mcp` server
 included), run `remove_host -t <host>` or `unload` there instead. A named host under
 another owner's operation lock still attaches, and its lock-taking calls fail
@@ -566,9 +567,11 @@ Attach the host with no update loaded (`add_host -t <host>`) and run
 `unlock -t <host> -f` (force) to remove a lock left by another user or session.
 Without `-t` it removes the locks of every enabled
 host, those other testers still use included. mtui also reaps locks older than
-`[lock] stale_age` automatically on connect (see
-[Configuration](configuration.md)); `unlock -t <host> -p -f` removes a pool claim
-instead of the operation lock.
+`[lock] stale_age` automatically on connect, unless their lease is live, and an
+expired lease of another mtui process of your user whatever its age (see
+[Leases](concepts.md#leases) for the full rules and
+[Configuration](configuration.md) for the settings); `unlock -t <host> -p -f`
+removes a pool claim instead of the operation lock.
 
 ## Which update should I pick up next?
 

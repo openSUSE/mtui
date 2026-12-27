@@ -162,8 +162,8 @@ command out across all of them.
   process` where the holder is a template of the same process (`another
   session's <RRID>` where it belongs to another session). A fresh remote
   claim blocks `-t` with no override on that template: have the holding template
-  run `unlock --pool --force -t <host>`, or wait for the stale reap
-  (`[lock] pool_stale_age`); a force flag for `-t` itself does not exist yet.
+  run `unlock --pool --force -t <host>`, or, if that mtui is gone, wait for the
+  stale reap (`[lock] pool_stale_age`); a force flag for `-t` itself does not exist yet.
   That unlock helps only another mtui process: within one process, the sessions
   of one `mtui-mcp` server included, the in-process claim stays with the template
   that took it until it runs `remove_host` or `unload` or its session closes, and
@@ -383,9 +383,10 @@ that reset fails too, the warning says so.
 
 `show_log` omits the XML of a zypper dry run that succeeded, whoever ran it (the
 guard, or a `run` command with the same `zypper -x -n in|rm --dry-run` or
-`zypper -x -n --no-refresh in|rm --dry-run` prefix, with or without a leading
-`LC_ALL=C`);
-a failed or unreadable dry run's XML is shown, as it holds zypper's reason.
+`zypper -x -n --no-refresh in|rm --dry-run` prefix); a failed or unreadable dry
+run's XML is shown, as it holds zypper's reason. Do not start the
+command you give to `run` with `LC_ALL=C`: `run` quotes that word, so the host
+looks for a command of that name and exits `127`.
 
 `downgrade` sends each host one transaction carrying exactly the
 `name=version` set its dry run judged; on zypper hosts it runs only when
@@ -529,8 +530,8 @@ client sees it too):
 - an operation lock or pool claim this session still holds after the close,
   with why — `link down` (the release was skipped), `release failed`, or
   `teardown abandoned` (the close ran out of time) — and how it goes away: a
-  reboot clears it, otherwise it stays until it is older than
-  `[lock] stale_age` (`pool_stale_age`) or someone runs `unlock -t <host> -f`
+  reboot clears it, otherwise it stays until an mtui [reaps](#leases) it or
+  someone runs `unlock -t <host> -f`
   (`unlock -t <host> -p -f`). `unlock` reaches attached hosts only, so attach
   the host first, with no update loaded (`add_host -t <host>`): a claim left
   there refuses it while another update is loaded. With the same update loaded
@@ -755,10 +756,12 @@ process — is left alone and reported `skipped`. A foreign lock points at
 is released from the template that took it. `unlock -f` force-removes a lock held by another user or
 session regardless of who took it. mtui also reaps a pre-existing lock older
 than `[lock] stale_age` on connect (almost always left over from a crashed
-session); see [Configuration](configuration.md) for `reap_stale`, `stale_age`,
-`wait`, and `wait_poll`. The one exception is
-[`list_refhosts --free`](cli.md#list_refhosts): its connect is a read-only
-survey, so it never reaps. Its `lock` column reports one of `free`, `locked`,
+session), unless its lease is live. An expired lease of another mtui process of
+your user is reaped whatever its age; see [Leases](#leases) for the full rules
+and [Configuration](configuration.md) for `reap_stale`, `stale_age`,
+`wait`, and `wait_poll`. The connect of
+[`list_refhosts --free`](cli.md#list_refhosts) is a read-only survey, so it
+never reaps. Its `lock` column reports one of `free`, `locked`,
 `pool` (free but pool-claimed), `locked+pool`, `unreachable` (the host could
 not be probed), or `unknown` (the probe never completed for it), followed by
 who holds it: `since <time> by <user> : <comment>` for the operation lock and
