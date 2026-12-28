@@ -53,11 +53,11 @@ scraper.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 # OBS "Signature" (SSH) auth (G1c). `ssh-key` provides the SSHSIG wire-format
-# signer (`sshsig` module) + `Fingerprint` for any key type; pinned to the exact
-# version russh resolves so Cargo unifies on one copy and the file-key and
+# signer (`sshsig` module) + `Fingerprint` for any key type; kept on russh's
+# own requirement so Cargo unifies on one copy and the file-key and
 # ssh-agent (russh) paths share `ssh_key::PublicKey`/`PrivateKey`. `crypto`
 # enables ed25519/ecdsa/rsa/p256 signing (RSA is signed rsa-sha2-512, not SHA-1).
-ssh-key = { version = "=0.7.0-rc.12", features = ["crypto", "encryption", "std"] }
+ssh-key = { version = "0.7.1", features = ["crypto", "encryption", "std"] }
 thiserror.workspace = true
 tokio = { workspace = true }
 tokio-util.workspace = true

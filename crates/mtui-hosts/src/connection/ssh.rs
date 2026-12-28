@@ -1443,12 +1443,11 @@ async fn establish(
     transport: TransportTimers,
     tcp_timeout: Option<Duration>,
 ) -> Result<Handle<ClientHandler>> {
-    let config = Arc::new(ClientConfig {
-        inactivity_timeout: transport.inactivity,
-        keepalive_interval: transport.keepalive,
-        keepalive_max: KEEPALIVE_MAX,
-        ..ClientConfig::default()
-    });
+    let mut config = ClientConfig::default();
+    config.inactivity_timeout = transport.inactivity;
+    config.keepalive_interval = transport.keepalive;
+    config.keepalive_max = KEEPALIVE_MAX;
+    let config = Arc::new(config);
     let handler = ClientHandler {
         hostname: hostname.to_owned(),
         connect_host: resolved.connect_host.clone(),

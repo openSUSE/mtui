@@ -43,7 +43,7 @@ fn assert_authz_verifies(signer: &PrivateKey, authz: &str) {
     use base64ct::{Base64, Encoding as _};
     use mtui_datasources::obs::sshsig;
     use ssh_key::SshSig;
-    use ssh_key::encoding::Decode;
+    use ssh_key::encoding::{Decode, Decoder};
 
     let b64 = authz
         .split("signature=\"")
@@ -62,7 +62,7 @@ fn assert_authz_verifies(signer: &PrivateKey, authz: &str) {
         .parse()
         .unwrap();
     let bytes = Base64::decode_vec(b64).unwrap();
-    let sig = SshSig::decode(&mut bytes.as_slice()).unwrap();
+    let sig = SshSig::decode(&mut Decoder::new(bytes.as_slice()).unwrap()).unwrap();
     assert_eq!(sig.public_key(), signer.public_key().key_data());
     assert_eq!(sig.hash_alg(), HashAlg::Sha512);
     let msg = sshsig::created_message(created);

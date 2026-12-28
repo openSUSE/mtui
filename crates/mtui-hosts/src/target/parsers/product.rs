@@ -132,12 +132,14 @@ fn collect_fields(bytes: &[u8]) -> Result<std::collections::HashMap<String, Stri
     Ok(fields)
 }
 
-fn xml_err(e: &impl std::fmt::Display) -> HostError {
+fn xml_err(e: &quick_xml::Error) -> HostError {
+    // quick-xml keeps the detail out of its own `Display`.
+    let detail = std::error::Error::source(e).map_or_else(String::new, |s| format!(": {s}"));
     HostError::Sftp {
         host: String::new(),
-        // quick-xml quotes the file's own text, an end tag for one.
+        // The detail quotes the file's own text, an end tag for one.
         reason: one_line(
-            &format!("product XML parse error: {e}"),
+            &format!("product XML parse error: {e}{detail}"),
             Some(MESSAGE_LIMIT),
         ),
     }
@@ -221,7 +223,7 @@ mod tests {
     fn a_parse_error_shows_a_hostile_end_tag_as_one_bounded_line() {
         let xml = format!("<product><name>x</name></{}>", hostile_tag());
         let err = parse_product(xml.as_bytes()).expect_err("should fail");
-        let shown = "product XML parse error: ill-formed document: \
+        let shown = "product XML parse error: ill-formed XML: \
                      expected `</product>`, but `</x h9: ok";
         assert_eq!(
             err.to_string(),

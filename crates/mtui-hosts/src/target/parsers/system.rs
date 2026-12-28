@@ -545,7 +545,7 @@ mod tests {
         let conf = || sles_with_two_addons().with_file("/etc/transactional-update.conf", b"");
         let other = || MockConnection::new("sles.example").with_missing_dir("/etc/products.d");
         let bad_xml = b"<product><name>x</wrong></product>";
-        let xml = "product XML parse error: ill-formed document: \
+        let xml = "product XML parse error: ill-formed XML: \
                    expected `</name>`, but `</wrong>` was found";
         let cases = [
             (
