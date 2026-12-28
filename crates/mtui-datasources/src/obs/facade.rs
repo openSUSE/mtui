@@ -2,9 +2,9 @@
 //!
 //! The [`Osc`] seam binds the resolved [`Config`] and target
 //! [`RequestReviewID`] to the five QAM operations ([`crate::obs::qam`]), reading
-//! credentials from the user's oscrc — located like `osc` (`$OSC_CONFIG` →
-//! `$XDG_CONFIG_HOME/osc/oscrc` → `~/.oscrc`) ([`read_credentials`]) — and
-//! authenticating with SSH signature auth ([`ObsSignatureAuth`]).
+//! credentials from `[obs] user`/`sshkey` or the user's oscrc
+//! ([`read_credentials`]) and authenticating with SSH signature auth
+//! ([`ObsSignatureAuth`]).
 //!
 //! ## Never-raise contract
 //!
@@ -127,7 +127,7 @@ impl Osc {
     /// # Errors
     ///
     /// Returns [`ObsError::NoCredentials`] or [`ObsError::Config`] when the
-    /// oscrc credentials cannot be read.
+    /// OBS credentials cannot be read.
     pub async fn extras_for_many(
         config: &Config,
         http: HttpClient,
@@ -380,17 +380,17 @@ impl Osc {
     }
 }
 
-/// The production client factory: read oscrc and attach SSH signature auth.
+/// The production client factory: read the credentials and attach SSH signature
+/// auth.
 ///
-/// Reads the credentials for `obs_api_url` from the oscrc located like `osc`
-/// (`$OSC_CONFIG` → `$XDG_CONFIG_HOME/osc/oscrc` → `~/.oscrc`), wraps `http`
+/// Reads the credentials for `obs_api_url` ([`read_credentials`]), wraps `http`
 /// in an [`ObsClient`] against `obs_api_url` with the coarse
 /// `obs_request_timeout` budget and the `obs_write_timeout` write read
 /// timeout, and injects an [`ObsSignatureAuth`] signer
 /// for the acting user's key. The TLS posture is `http`'s, not re-derived
 /// from `config.ssl_verify`.
 fn build_client(config: &Config, http: &HttpClient) -> Result<Built, ObsError> {
-    let credentials = read_credentials(&config.obs_api_url)?;
+    let credentials = read_credentials(config)?;
     let auth = ObsSignatureAuth::new(
         credentials.user.clone(),
         credentials.sshkey_path.clone(),

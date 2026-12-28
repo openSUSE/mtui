@@ -1,20 +1,24 @@
-//! Native reader for OBS/IBS credentials from oscrc (no `osc` subprocess).
+//! Native reader for OBS/IBS credentials from mtui's `[obs] user` / `sshkey`
+//! and, for what they leave unset, from oscrc (no `osc` subprocess).
 //!
-//! Parses the user's existing oscrc (genuine INI) and resolves the credentials
-//! for one apiurl into a small [`ObsCredentials`]. The file is located exactly
-//! like `osc` itself (`$OSC_CONFIG` → `$XDG_CONFIG_HOME/osc/oscrc` →
-//! `~/.oscrc`), so mtui reads the same one without importing it.
+//! Resolves the credentials for one apiurl into a small [`ObsCredentials`].
+//! With both keys set the oscrc is neither looked for nor read. Otherwise it
+//! (genuine INI) is located exactly like `osc` itself (`$OSC_CONFIG` →
+//! `$XDG_CONFIG_HOME/osc/oscrc` → `~/.oscrc`), so mtui reads the same one
+//! without importing it.
 //!
 //! mtui authenticates by SSH signature, so this reader deliberately does **not**
 //! read `pass`/`passx` for that Signature-only target: pulling a plaintext
 //! password into memory for a code path that never fires would be pure exposure.
 //! Every failure is a typed, fail-closed [`ObsError::NoCredentials`] (nothing
-//! configured) or [`ObsError::Config`] (a broken setup) naming the real oscrc
-//! file/section, and there is no interactive prompt.
+//! configured) or [`ObsError::Config`] (a broken setup) naming the unset
+//! `[obs]` keys and the real oscrc file/section, and there is no interactive
+//! prompt.
 
 use std::path::{Path, PathBuf};
 
 use ini::Ini;
+use mtui_config::Config;
 use thiserror::Error;
 use tracing::warn;
 
@@ -48,10 +52,11 @@ const UNSUPPORTED_MGR: [&str; 2] = ["keyring", "transient"];
 pub struct ObsCredentials {
     /// The OBS API URL these credentials authenticate against.
     pub apiurl: String,
-    /// The oscrc `user` for this apiurl (does not inherit from `[general]`).
+    /// `[obs] user`, else the oscrc `user` for this apiurl (which does not
+    /// inherit from `[general]`).
     pub user: String,
-    /// The path of the oscrc file these credentials were read from.
-    pub source: String,
+    /// The path of the oscrc file, when it was read.
+    pub source: Option<String>,
     /// A private-key file on disk, when `sshkey` named a path.
     pub sshkey_path: Option<PathBuf>,
     /// An ssh-agent key's `SHA256:…` fingerprint, when `sshkey` named one.
@@ -132,7 +137,7 @@ pub fn default_conffile() -> PathBuf {
     xdg_path
 }
 
-/// Resolve an oscrc `sshkey` value to `(path, fingerprint)`.
+/// Resolve an `sshkey` value (oscrc's or `[obs] sshkey`) to `(path, fingerprint)`.
 ///
 /// A `SHA256:…` (or other `ALG:…`) value names an ssh-agent key by fingerprint
 /// and yields `(None, Some(fingerprint))`. Otherwise it is a private-key file: a
@@ -143,7 +148,7 @@ pub fn default_conffile() -> PathBuf {
 pub fn resolve_sshkey(raw: &str) -> Result<(Option<PathBuf>, Option<String>), ObsError> {
     let value = raw.trim();
     if value.is_empty() {
-        return Err(ObsError::Config("oscrc 'sshkey' is empty".to_owned()));
+        return Err(ObsError::Config("'sshkey' is empty".to_owned()));
     }
     if is_fingerprint(value) {
         return Ok((None, Some(value.to_owned())));
@@ -243,27 +248,29 @@ impl OscrcError {
             Self::NoUser { .. } => "no user in its oscrc section",
         }
     }
-}
 
-impl From<OscrcError> for ObsError {
-    fn from(e: OscrcError) -> Self {
-        match e {
-            OscrcError::Unparseable { .. } => Self::Config(e.to_string()),
-            _ => Self::NoCredentials(e.to_string()),
+    fn into_obs(self, unset: &str) -> ObsError {
+        let message = set_or_use_osc(unset, &self.to_string());
+        match self {
+            Self::Unparseable { .. } => ObsError::Config(message),
+            _ => ObsError::NoCredentials(message),
         }
     }
 }
 
-/// The parsed oscrc, the section matching an apiurl, and that section's
-/// `user`: what both [`read_user`] and [`read_credentials`] need.
-struct UserSection {
+/// An oscrc `fault`, after the `unset` mtui keys that make the oscrc unneeded.
+fn set_or_use_osc(unset: &str, fault: &str) -> String {
+    format!("set {unset} in mtui's config, or use osc's config: {fault}")
+}
+
+/// The parsed oscrc and the section matching an apiurl.
+struct OscSection {
     path: PathBuf,
     ini: Ini,
     section: String,
-    user: String,
 }
 
-fn user_section(apiurl: &str) -> Result<UserSection, OscrcError> {
+fn osc_section(apiurl: &str) -> Result<OscSection, OscrcError> {
     let path = default_conffile();
 
     if !path.is_file() {
@@ -297,41 +304,44 @@ fn user_section(apiurl: &str) -> Result<UserSection, OscrcError> {
         });
     };
 
-    let user = ini
-        .get_from(Some(section.as_str()), "user")
+    Ok(OscSection { path, ini, section })
+}
+
+fn osc_user(found: &OscSection, apiurl: &str) -> Result<String, OscrcError> {
+    let user = found
+        .ini
+        .get_from(Some(found.section.as_str()), "user")
         .unwrap_or("")
-        .trim()
-        .to_owned();
+        .trim();
     if user.is_empty() {
         return Err(OscrcError::NoUser {
             apiurl: apiurl.to_owned(),
         });
     }
-    Ok(UserSection {
-        path,
-        ini,
-        section,
-        user,
-    })
+    Ok(user.to_owned())
 }
 
-/// The oscrc `user` for `apiurl`, which is the login OBS records this
-/// account's review actions under. Unlike [`read_credentials`] it needs no
-/// signing key, so a password, keyring or key-less oscrc still answers.
+/// The login OBS records this account's review actions under: `[obs] user`,
+/// else the oscrc `user` for `[obs] api_url`. Unlike [`read_credentials`] it
+/// needs no signing key, so a password, keyring or key-less oscrc still
+/// answers.
 ///
 /// # Errors
 ///
-/// [`OscrcError`] when there is no oscrc, it does not parse, or it has no
-/// section or `user` for `apiurl`.
-pub fn read_user(apiurl: &str) -> Result<String, OscrcError> {
-    user_section(apiurl).map(|found| found.user)
+/// [`OscrcError`] when `[obs] user` is unset and there is no oscrc, it does
+/// not parse, or it has no section or `user` for the apiurl.
+pub fn read_user(config: &Config) -> Result<String, OscrcError> {
+    if let Some(user) = &config.obs_user {
+        return Ok(user.clone());
+    }
+    osc_user(&osc_section(&config.obs_api_url)?, &config.obs_api_url)
 }
 
-/// Read SSH-signature credentials for `apiurl` from oscrc.
+/// Read the SSH-signature credentials for `[obs] api_url`.
 ///
-/// `apiurl` is the OBS API URL whose oscrc section to read (its section header
-/// must equal this value). The oscrc is located like `osc` (see
-/// [`default_conffile`]): `$OSC_CONFIG` → `$XDG_CONFIG_HOME/osc/oscrc` →
+/// `[obs] user` and `[obs] sshkey` win; one left unset comes from the oscrc
+/// section whose header equals the apiurl. The oscrc is located like `osc`
+/// (see [`default_conffile`]): `$OSC_CONFIG` → `$XDG_CONFIG_HOME/osc/oscrc` →
 /// `~/.oscrc`.
 ///
 /// Errors with [`ObsError::NoCredentials`] when nothing is configured (no
@@ -339,13 +349,60 @@ pub fn read_user(apiurl: &str) -> Result<String, OscrcError> {
 /// mtui cannot read) and [`ObsError::Config`] for a broken setup (an
 /// unparseable oscrc, a missing key file), naming the real failing
 /// file/section. Never prompts, never leaks the offending source line.
-pub fn read_credentials(apiurl: &str) -> Result<ObsCredentials, ObsError> {
-    let UserSection {
-        path,
+pub fn read_credentials(config: &Config) -> Result<ObsCredentials, ObsError> {
+    let apiurl = config.obs_api_url.as_str();
+    let (user, (sshkey_path, sshkey_fingerprint), source) =
+        match (&config.obs_user, &config.obs_sshkey) {
+            (Some(user), Some(sshkey)) => (user.clone(), own_sshkey(sshkey)?, None),
+            (own_user, own_key) => {
+                let unset = match (own_user, own_key) {
+                    (Some(_), _) => "[obs] sshkey",
+                    (None, Some(_)) => "[obs] user",
+                    (None, None) => "[obs] user and sshkey",
+                };
+                let found = osc_section(apiurl).map_err(|e| e.into_obs(unset))?;
+                let user = match own_user {
+                    Some(user) => user.clone(),
+                    None => osc_user(&found, apiurl).map_err(|e| e.into_obs("[obs] user"))?,
+                };
+                let key = match own_key {
+                    Some(sshkey) => own_sshkey(sshkey)?,
+                    None => osc_sshkey(&found, apiurl)?,
+                };
+                (user, key, Some(found.path.display().to_string()))
+            }
+        };
+    Ok(ObsCredentials {
+        apiurl: apiurl.to_owned(),
+        user,
+        source,
+        sshkey_path,
+        sshkey_fingerprint,
+    })
+}
+
+/// The key `[obs] sshkey` names. The error reaches MCP replies, so it does not
+/// quote the operator-local value.
+fn own_sshkey(raw: &str) -> Result<(Option<PathBuf>, Option<String>), ObsError> {
+    let key = resolve_sshkey(raw)?;
+    if key.0.as_deref().is_some_and(|path| !key_available(path)) {
+        return Err(ObsError::Config(
+            "the ssh key file that [obs] sshkey in mtui's config names does not exist".to_owned(),
+        ));
+    }
+    Ok(key)
+}
+
+/// The key the oscrc names for `apiurl`.
+fn osc_sshkey(
+    found: &OscSection,
+    apiurl: &str,
+) -> Result<(Option<PathBuf>, Option<String>), ObsError> {
+    let OscSection {
         ini,
         section: section_name,
-        user,
-    } = user_section(apiurl)?;
+        ..
+    } = found;
 
     // `sshkey` inherits from [general] when the host section omits it, matching
     // osc's FromParent resolution; `user` and `credentials_mgr_class` do not
@@ -379,18 +436,24 @@ pub fn read_credentials(apiurl: &str) -> Result<ObsCredentials, ObsError> {
         if !mgr.is_empty() {
             let lower = mgr.to_lowercase();
             if UNSUPPORTED_MGR.iter().any(|bad| lower.contains(bad)) {
-                return Err(ObsError::NoCredentials(format!(
-                    "oscrc [{apiurl}] has no 'sshkey' and uses \
-                     credentials_mgr_class={mgr:?}, whose secret is not stored in \
-                     the file; the native OBS backend cannot read it and never \
-                     prompts. Add an 'sshkey' entry to authenticate by SSH signature"
+                return Err(ObsError::NoCredentials(set_or_use_osc(
+                    "[obs] sshkey",
+                    &format!(
+                        "oscrc [{apiurl}] has no 'sshkey' and uses \
+                         credentials_mgr_class={mgr:?}, whose secret is not stored in \
+                         the file; the native OBS backend cannot read it and never \
+                         prompts. Add an 'sshkey' entry to authenticate by SSH signature"
+                    ),
                 )));
             }
         }
-        return Err(ObsError::NoCredentials(format!(
-            "oscrc [{apiurl}] has no 'sshkey' (in the section or [general]); the \
-             native OBS backend requires SSH-signature auth (plaintext-password \
-             auth is not supported)"
+        return Err(ObsError::NoCredentials(set_or_use_osc(
+            "[obs] sshkey",
+            &format!(
+                "oscrc [{apiurl}] has no 'sshkey' (in the section or [general]); the \
+                 native OBS backend requires SSH-signature auth (plaintext-password \
+                 auth is not supported)"
+            ),
         )));
     }
     // `pass`/`passx` are never read here — see the module doc.
@@ -405,13 +468,7 @@ pub fn read_credentials(apiurl: &str) -> Result<ObsCredentials, ObsError> {
         )));
     }
 
-    Ok(ObsCredentials {
-        apiurl: apiurl.to_owned(),
-        user,
-        source: path.display().to_string(),
-        sshkey_path: key_path,
-        sshkey_fingerprint: fingerprint,
-    })
+    Ok((key_path, fingerprint))
 }
 
 #[cfg(test)]

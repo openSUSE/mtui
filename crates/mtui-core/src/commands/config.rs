@@ -51,6 +51,8 @@ fn attr_value(config: &Config, attr: &str) -> Option<String> {
                 SECRET_MASK.to_owned()
             }
         }
+        "obs_user" => config.obs_user.clone().unwrap_or_default(),
+        "obs_sshkey" => config.obs_sshkey.clone().unwrap_or_default(),
         "gitea_url" => config.gitea_url.clone(),
         "gitea_pulls_repo" => config.gitea_pulls_repo.clone(),
         "gitea_kernel_pulls_repo" => config.gitea_kernel_pulls_repo.clone(),
@@ -116,7 +118,13 @@ fn ssl_verify_to_string(v: &SslVerify) -> String {
 ///
 /// Single-change unit with `attr_value`, `MCP_URL_ATTRS` and `ATTRS`: adding an
 /// attribute updates all applicable lists, or the subset assertions fail.
-const MCP_HIDDEN_ATTRS: &[&str] = &["template_dir", "session_user", "refhosts_path"];
+const MCP_HIDDEN_ATTRS: &[&str] = &[
+    "template_dir",
+    "session_user",
+    "refhosts_path",
+    "obs_user",
+    "obs_sshkey",
+];
 
 /// Endpoint-valued attributes, shown userinfo-stripped on the MCP surface (a
 /// no-op when no userinfo is present, so clean defaults render identically).
@@ -211,7 +219,7 @@ fn print_notices(session: &mut Session) {
 
 /// The attribute names `show` lists when given none, in a stable order.
 /// Part of the `attr_value`/`MCP_HIDDEN_ATTRS`/`MCP_URL_ATTRS` single-change unit.
-const ATTRS: [&str; 49] = [
+const ATTRS: [&str; 51] = [
     "template_dir",
     "session_user",
     "install_logs",
@@ -235,6 +243,8 @@ const ATTRS: [&str; 49] = [
     "teregen_api_v2",
     "openqa_instance",
     "openqa_instance_baremetal",
+    "obs_user",
+    "obs_sshkey",
     "gitea_token",
     "gitea_url",
     "gitea_pulls_repo",
@@ -939,9 +949,13 @@ mod tests {
             ("session_user", "alice"),
             ("template_dir", "/home/alice/templates"),
             ("refhosts_path", "/home/alice/refhosts.yml"),
+            ("obs_user", "alice"),
+            ("obs_sshkey", "/home/alice/keys/id_obs"),
         ] {
             let (mut session, _buf) = empty_session();
             match attr {
+                "obs_user" => session.config.obs_user = Some(planted.to_owned()),
+                "obs_sshkey" => session.config.obs_sshkey = Some(planted.to_owned()),
                 "session_user" => session.config.session_user = planted.to_owned(),
                 "template_dir" => {
                     session.config.template_dir = std::path::PathBuf::from(planted);
@@ -964,6 +978,8 @@ mod tests {
             let (mut session, buf) = empty_session();
             session.is_repl = true;
             match attr {
+                "obs_user" => session.config.obs_user = Some(planted.to_owned()),
+                "obs_sshkey" => session.config.obs_sshkey = Some(planted.to_owned()),
                 "session_user" => session.config.session_user = planted.to_owned(),
                 "template_dir" => {
                     session.config.template_dir = std::path::PathBuf::from(planted);

@@ -574,16 +574,16 @@ fn document_line(touched: &[&str]) -> Option<String> {
     Some(format!("document: {} updated", touched.join(", ")))
 }
 
-/// The `people.testers` entry for this export: the oscrc user, as the teregen
-/// auth layer uses. `None` (and a warning) when oscrc has no usable credentials;
+/// The `people.testers` entry for this export: the OBS login, as the teregen
+/// auth layer uses. `None` (and a warning) without usable OBS credentials;
 /// a missing identity must not block the export.
 fn build_tester_entry(session: &Session) -> Option<mtui_types::report_document::TesterEntry> {
-    let creds = match mtui_datasources::obs::oscrc::read_credentials(&session.config.obs_api_url) {
+    let creds = match mtui_datasources::obs::oscrc::read_credentials(&session.config) {
         Ok(creds) => creds,
         Err(e) => {
             tracing::warn!(
                 error = %e,
-                "could not resolve oscrc identity; skipping people.testers append"
+                "could not resolve the OBS identity; skipping people.testers append"
             );
             return None;
         }

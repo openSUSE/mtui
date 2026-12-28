@@ -30,7 +30,7 @@ pub struct PutArgs {
     pub id: String,
     /// The teregen v2 base URL.
     pub base: String,
-    /// Override the principal sent to teregen (default: the oscrc user).
+    /// Override the principal sent to teregen (default: the OBS login).
     pub user: Option<String>,
     /// Upload this file's contents instead of the just-fetched document.
     pub file: Option<PathBuf>,
@@ -94,15 +94,15 @@ impl PutArgs {
 ///
 /// # Errors
 ///
-/// Returns an error if oscrc credentials cannot be read, the document to
+/// Returns an error if the OBS credentials cannot be read, the document to
 /// upload cannot be resolved (neither a successful `GET` nor `--file`), or the
 /// upload itself fails (including every
 /// [`TeregenV2WriteError`](mtui_datasources::teregen::TeregenV2WriteError)
 /// variant).
 pub async fn run(args: &PutArgs, verify: VerifyPolicy) -> Result<()> {
     let config = mtui_config::Config::load(None);
-    let creds = oscrc::read_credentials(&config.obs_api_url)
-        .context("reading oscrc SSH-signature credentials")?;
+    let creds =
+        oscrc::read_credentials(&config).context("reading the OBS SSH-signature credentials")?;
     let principal = args.user.clone().unwrap_or_else(|| creds.user.clone());
 
     println!("principal:    {principal}");

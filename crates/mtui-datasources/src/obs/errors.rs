@@ -46,8 +46,8 @@ pub enum ObsError {
     #[error("{0}")]
     Timeout(String),
 
-    /// A configuration/credential fault from the oscrc or the SSH-signature
-    /// signer.
+    /// A configuration/credential fault from `[obs] sshkey`, the oscrc or the
+    /// SSH-signature signer.
     ///
     /// A fail-closed, secret-safe message naming the failing oscrc
     /// file/section. [`crate::obs::oscrc`] never interpolates a parser error's
@@ -56,8 +56,8 @@ pub enum ObsError {
     #[error("{0}")]
     Config(String),
 
-    /// No OBS credentials are configured for the API: no oscrc file, no
-    /// section or `user` for the apiurl, or no `sshkey`. Distinct from
+    /// No OBS credentials are configured for the API: an unset `[obs]` key, and
+    /// no oscrc file, section, `user` or `sshkey` to supply it. Distinct from
     /// [`Config`](ObsError::Config), a configured but unusable setup.
     #[error("{0}")]
     NoCredentials(String),

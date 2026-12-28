@@ -178,7 +178,7 @@ impl Command for Updates {
                 .long("mine")
                 .action(ArgAction::SetTrue)
                 .help(
-                    "filter to updates assigned to your oscrc login for [obs] api_url \
+                    "filter to updates assigned to your OBS login for [obs] api_url \
                      and, with a [gitea] token, its Gitea login",
                 ),
         )
@@ -784,18 +784,18 @@ pub(crate) struct MineWording {
 
 const UPDATES_MINE: MineWording = MineWording {
     only: "listing only updates assigned to {login}",
-    remedy: "pass --assignee <login>",
-    no_token: "fix the oscrc or pass --assignee <login>",
+    remedy: "set [obs] user or pass --assignee <login>",
+    no_token: "set [obs] user, fix the oscrc or pass --assignee <login>",
 };
 
-/// Read the oscrc login and resolve the Gitea token's owner, then combine them
+/// Read the OBS login and resolve the Gitea token's owner, then combine them
 /// as [`mine_logins`] does.
 pub(crate) async fn resolve_mine(
     session: &mut Session,
     wording: &MineWording,
 ) -> Result<MineLogins, CommandError> {
     // oscrc errors name local files, so headlessly only the fault.
-    let principal = oscrc::read_user(&session.config.obs_api_url).map_err(|e| {
+    let principal = oscrc::read_user(&session.config).map_err(|e| {
         if session.is_repl {
             e.to_string()
         } else {
@@ -815,8 +815,8 @@ pub(crate) async fn resolve_mine(
     mine_logins(&session.config.obs_api_url, principal, gitea, wording)
 }
 
-/// `--mine` asks about the logins assignments are recorded under: the oscrc
-/// `user` for `obs_api_url` (`principal`) and the Gitea token owner's login
+/// `--mine` asks about the logins assignments are recorded under: the OBS
+/// login for `obs_api_url` (`principal`) and the Gitea token owner's login
 /// (`gitea`, `None` without a token). Either alone still answers, so a failed
 /// one becomes a note; with neither there is nobody to ask about.
 pub(crate) fn mine_logins(
@@ -827,7 +827,7 @@ pub(crate) fn mine_logins(
 ) -> Result<MineLogins, CommandError> {
     let no_principal = |reason: String| {
         format!(
-            "the OBS login (the oscrc user for [{}]) could not be read: {reason}",
+            "the OBS login ([obs] user, or the oscrc user for [{}]) could not be read: {reason}",
             sanitize_url(obs_api_url)
         )
     };
@@ -1472,7 +1472,7 @@ async fn enrich_shown_with_obs(
     if failed == total {
         return Err(CommandError::Other(format!(
             "OBS details unavailable for all {total} shown rows ({first_err}); \
-             check [obs] api_url and the oscrc credentials"
+             check [obs] api_url and the OBS credentials"
         )));
     }
     Ok(())
@@ -1954,6 +1954,24 @@ mod tests {
         }
     }
 
+    /// `[obs] user` alone answers `--mine`: no oscrc, no signing key.
+    #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
+    async fn mine_needs_only_the_obs_user_key() {
+        let server = MockServer::start().await;
+        let rows = serde_json::json!([assigned_row("a", 1, "carol")]);
+        mount_assigned(&server, "carol", rows, 1).await;
+        let _oscrc = crate::commands::testkit::NoOscrc::set();
+        let (mut session, buf) = mine_session(&server, false);
+        session.config.obs_user = Some("carol".to_owned());
+
+        let args = matches(&Updates, &["--mine"]);
+        Updates.call(&mut session, &args).await.unwrap();
+        let out = buf.contents();
+        assert!(out.contains("Update queue (1):"), "{out}");
+        assert!(!out.contains("note:"), "{out}");
+    }
+
     /// Headlessly the refusal tells the three oscrc faults apart without
     /// naming the oscrc file.
     #[tokio::test]
@@ -1981,7 +1999,8 @@ mod tests {
                 .unwrap_err()
                 .to_string();
             assert!(msg.contains(&format!(": {fault},")), "{msg}");
-            assert!(msg.contains("the OBS login"), "{msg}");
+            assert!(msg.contains("the OBS login ([obs] user, or "), "{msg}");
+            assert!(msg.contains("; set [obs] user, "), "{msg}");
             let tmp = dir.path().display().to_string();
             assert!(!msg.contains(&tmp), "headless leaks a path: {msg}");
             assert!(

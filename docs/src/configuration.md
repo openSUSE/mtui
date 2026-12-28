@@ -328,7 +328,9 @@ The native OBS/IBS QAM review backend.
 
 | Key | Type | Default | Meaning |
 |-----|------|---------|---------|
-| `api_url` | URL | `https://api.suse.de` | OBS/IBS API the review backend acts against. Must equal a section header in your `oscrc`. |
+| `api_url` | URL | `https://api.suse.de` | OBS/IBS API the review backend acts against. When your `oscrc` is read (see Credentials below), it must equal a section header there. |
+| `user` | string | *(unset)* | Your OBS login. Unset, or blank, takes it from your `oscrc`. |
+| `sshkey` | string | *(unset)* | The SSH key that signs for `user`, with the same values as in `oscrc`: a file name under `~/.ssh`, a path (a leading `~` is expanded), or the `SHA256:…` fingerprint of a key in the ssh-agent. It names the key and never holds it. Unset, or blank, takes it from your `oscrc`. |
 | `request_timeout` | seconds (>0) | `600` | Coarse wall-clock budget for a whole native OBS operation, checked *between* HTTP calls (not a mid-call hard kill). It also bounds the retries of a timed-out review accept/decline. |
 | `write_timeout` | seconds (>0) | `120` | How long one call that changes OBS state waits for its answer: the review accept/decline behind `approve`/`reject`, the `MAINT:RejectReason` update, `assign`/`unassign` and `comment`. Reads keep 30 s. |
 
@@ -367,10 +369,25 @@ back, so a timeout there fails and may or may not have been applied. A
 timed-out reject-reason update says so: check `MAINT:RejectReason` before
 running `reject` again.
 
-**Credentials** for OBS live only in your `oscrc`, not here. The oscrc is located
-like `osc` itself: `$OSC_CONFIG` → `$XDG_CONFIG_HOME/osc/oscrc` → `~/.oscrc`.
-There is no mtui-side path option — set `$OSC_CONFIG` to point at a non-default
-oscrc.
+**Credentials** for OBS are a login and an SSH key. Set both here and mtui needs
+no `oscrc`:
+
+```toml
+[obs]
+user = "your_login"
+sshkey = "id_ed25519"
+```
+
+With both set, the oscrc is not read at all. A key you leave out is read from
+the oscrc section for `api_url` (`sshkey` also from its `[general]`), and a key
+set here wins over the oscrc. The oscrc is located like `osc` itself:
+`$OSC_CONFIG` → `$XDG_CONFIG_HOME/osc/oscrc` → `~/.oscrc`. There is no mtui-side
+path option — set `$OSC_CONFIG` to point at a non-default oscrc.
+
+mtui signs in with the SSH key only. There is no password setting, and it never
+prompts for a passphrase: a protected key must be loaded in the ssh-agent.
+`config show` lists the two keys as `obs_user` and `obs_sshkey`. They are read
+when mtui starts, and `config set` does not change them.
 
 ## Secrets and credentials
 

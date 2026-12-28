@@ -415,7 +415,7 @@ reused.
   the refusal says so. A request no longer in review is refused too. After
   your own `approve` you hold nothing, so later host work needs the override.
 
-A read that fails, times out, or cannot be made (no oscrc credentials, no
+A read that fails, times out, or cannot be made (no OBS credentials, no
 Gitea token) refuses: a failed read never counts as held. A cancel during the
 read stops the command as cancelled, with no host touched.
 

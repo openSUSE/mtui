@@ -223,17 +223,17 @@ pub(crate) fn teregen_failure(e: &TeReGenError) -> String {
 
 /// Builds an authenticated teregen v2 write client for `commit`'s document
 /// path, reusing the session-scoped [`HttpClient`](mtui_datasources::HttpClient)
-/// like `teregen_client`. The signing identity is the oscrc SSH-signature
+/// like `teregen_client`. The signing identity is the SSH-signature
 /// credentials for `config.obs_api_url` — teregen reuses the OBS identity, no
 /// separate config key.
 ///
 /// # Errors
 ///
-/// [`CommandError::Other`] when the oscrc credentials cannot be read, or the
+/// [`CommandError::Other`] when the OBS credentials cannot be read, or the
 /// shared HTTP client cannot be built.
 pub fn teregen_v2_writer(session: &Session) -> Result<TeregenV2, CommandError> {
-    let creds = oscrc::read_credentials(&session.config.obs_api_url)
-        .map_err(|e| CommandError::Other(format!("could not read oscrc credentials: {e}")))?;
+    let creds = oscrc::read_credentials(&session.config)
+        .map_err(|e| CommandError::Other(format!("could not read the OBS credentials: {e}")))?;
     let http = session
         .http_client()
         .map_err(|e| CommandError::Other(format!("could not build TeReGen client: {e}")))?;
@@ -1737,7 +1737,7 @@ mod tests {
                     .unwrap_err();
 
                 assert!(
-                    matches!(&err, CommandError::Other(m) if m.contains("could not read oscrc credentials")),
+                    matches!(&err, CommandError::Other(m) if m.contains("could not read the OBS credentials")),
                     "{verb}: {err:?}"
                 );
                 assert!(obs.received_requests().await.unwrap().is_empty(), "{verb}");

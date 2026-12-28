@@ -6,7 +6,7 @@ use mtui_datasources::obs::oscrc;
 use mtui_datasources::sanitize_url;
 use mtui_datasources::teregen::{TokenStore, describe_age};
 
-use super::support::print_identity;
+use super::support::{print_identity, print_login_source};
 use crate::command::{Command, Scope};
 use crate::error::{CommandError, CommandResult};
 use crate::session::Session;
@@ -20,7 +20,7 @@ use crate::session::Session;
 ///
 /// Every teregen v2 read is anonymous, so only a mint exercises the login. This
 /// runs the same challenge + verify as `commit`/`approve`/`request_review` (the
-/// oscrc principal only, so one call cannot spend another principal's challenge
+/// OBS principal only, so one call cannot spend another principal's challenge
 /// budget) and prints the principal, key fingerprint, base, mint verdict and the
 /// age of the previously cached token, never the token itself.
 /// Session-level: [`Scope::Single`], no template flag.
@@ -64,8 +64,8 @@ impl TeregenLogin {
         // REPL-only (on the MCP deny-list): error strings below can name
         // local paths (oscrc/key files), printed verbatim like `whoami`'s
         // REPL half — no headless redaction exists on this command.
-        let creds = oscrc::read_credentials(&session.config.obs_api_url)
-            .map_err(|e| CommandError::Other(format!("could not read oscrc credentials: {e}")))?;
+        let creds = oscrc::read_credentials(&session.config)
+            .map_err(|e| CommandError::Other(format!("could not read the OBS credentials: {e}")))?;
         let base = session.config.teregen_api_v2.clone();
 
         let prev_line = match &store {
@@ -104,16 +104,7 @@ impl TeregenLogin {
 
         session.display.println("token: minted");
         if session.is_repl {
-            if let Some(path) = &creds.sshkey_path {
-                session
-                    .display
-                    .println(&format!("key path: {}", path.display()));
-            }
-            session.display.println(&format!(
-                "oscrc: [{}] in {}",
-                sanitize_url(&session.config.obs_api_url),
-                creds.source
-            ));
+            print_login_source(session, &creds);
         }
         Ok(())
     }
@@ -177,7 +168,7 @@ mod tests {
         unsafe { std::env::remove_var("OSC_CONFIG") };
         let err = res.unwrap_err();
         assert!(
-            matches!(&err, CommandError::Other(m) if m.contains("could not read oscrc credentials")),
+            matches!(&err, CommandError::Other(m) if m.contains("could not read the OBS credentials")),
             "got {err:?}"
         );
     }

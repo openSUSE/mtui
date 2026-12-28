@@ -10,6 +10,19 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
+- `[obs] user` and `[obs] sshkey` name the OBS login and its SSH key in mtui's
+  own config, so mtui no longer needs an `oscrc`. `sshkey` takes the same values
+  as there: a file name under `~/.ssh`, a path, or the `SHA256:…` fingerprint of
+  a key in the ssh-agent. With both set the oscrc is not read; one that is unset
+  or blank is still read from it. An error about a missing login names the key
+  to set. `config show` lists them as `obs_user` and `obs_sshkey`, and `whoami`
+  at the REPL says where the login came from. When the login cannot be read,
+  `whoami` now says `OBS login: unreadable` instead of `oscrc: unreadable`,
+  and a TeReGen write `could not read the OBS credentials` instead of
+  `could not read oscrc credentials`.
+  Errors about a protected or unusable SSH key no longer print its path.
+  **MCP note:** `config_show` refuses both attributes, as it does other
+  operator-local values (#1350).
 - `review_state`, `updates --live` and `list_metadata` name the built
   binaries no product composes when the report document lists them in
   `install.not_composed`: `review_state` adds a `not composed: <update>:

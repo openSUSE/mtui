@@ -1501,7 +1501,7 @@ expression: pretty
         },
         "mine": {
           "default": false,
-          "description": "add a mine column: whether the owner is your oscrc login for [obs] api_url or, with a [gitea] token, its Gitea login",
+          "description": "add a mine column: whether the owner is your OBS login for [obs] api_url or, with a [gitea] token, its Gitea login",
           "type": "boolean"
         },
         "route": {
@@ -2062,7 +2062,7 @@ expression: pretty
         },
         "mine": {
           "default": false,
-          "description": "filter to updates assigned to your oscrc login for [obs] api_url and, with a [gitea] token, its Gitea login",
+          "description": "filter to updates assigned to your OBS login for [obs] api_url and, with a [gitea] token, its Gitea login",
           "type": "boolean"
         },
         "offset": {

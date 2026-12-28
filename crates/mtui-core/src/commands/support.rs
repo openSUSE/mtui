@@ -524,6 +524,37 @@ pub(crate) fn print_identity(
     session.display.println(&format!("signing key: {key}"));
 }
 
+/// Prints the key path and where the login was read from. REPL only: it names
+/// local files.
+pub(crate) fn print_login_source(
+    session: &mut Session,
+    creds: &mtui_datasources::obs::oscrc::ObsCredentials,
+) {
+    if let Some(path) = &creds.sshkey_path {
+        session
+            .display
+            .println(&format!("key path: {}", path.display()));
+    }
+    let own: Vec<&str> = [
+        ("[obs] user", &session.config.obs_user),
+        ("[obs] sshkey", &session.config.obs_sshkey),
+    ]
+    .into_iter()
+    .filter_map(|(key, value)| value.as_ref().map(|_| key))
+    .collect();
+    if !own.is_empty() {
+        session
+            .display
+            .println(&format!("mtui config: {}", own.join(", ")));
+    }
+    if let Some(source) = &creds.source {
+        session.display.println(&format!(
+            "oscrc: [{}] in {source}",
+            mtui_datasources::sanitize_url(&session.config.obs_api_url)
+        ));
+    }
+}
+
 /// Guards a command body that requires a loaded update, so a data-source
 /// command fails cleanly instead of building a client for an empty RRID.
 ///

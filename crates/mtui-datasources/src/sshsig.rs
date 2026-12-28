@@ -40,7 +40,8 @@ const HASH_ALG: HashAlg = HashAlg::Sha512;
 /// Errors from building or resolving an SSHSIG signature.
 ///
 /// Fail-closed and secret-safe: no variant carries key material or a signature,
-/// only paths, fingerprints and error text from `ssh-key`/the agent.
+/// only paths, fingerprints and error text from `ssh-key`/the agent. The
+/// messages reach MCP replies, so they leave the key path out.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum SshSigError {
@@ -53,7 +54,7 @@ pub enum SshSigError {
 
     /// A configured private-key file could not be read as a usable key at all
     /// (distinct from "encrypted" — that falls back to the agent instead).
-    #[error("ssh key {} is not a usable private key ({source})", path.display())]
+    #[error("the configured ssh key file is not a usable private key ({source})")]
     UnusableKeyFile {
         /// The configured private-key file path.
         path: PathBuf,
@@ -76,7 +77,7 @@ pub enum SshSigError {
 
     /// A private-key file is encrypted (or absent) and no matching key is
     /// loaded in the ssh-agent.
-    #[error("{}", passphrase_protected_message(path, *hint_available, context))]
+    #[error("{}", passphrase_protected_message(*hint_available, context))]
     PassphraseProtected {
         /// The configured private-key file path.
         path: PathBuf,
@@ -107,18 +108,16 @@ pub enum SshSigError {
 
 /// Render [`SshSigError::PassphraseProtected`]'s message for the caller's
 /// `context`.
-fn passphrase_protected_message(path: &Path, hint_available: bool, context: &str) -> String {
+fn passphrase_protected_message(hint_available: bool, context: &str) -> String {
     let hint = if hint_available {
-        String::new()
+        ""
     } else {
-        format!(" (no {}.pub found to identify it)", path.display())
+        " (no .pub file beside it to identify it)"
     };
     format!(
-        "ssh key {} is passphrase-protected and no matching key is loaded in \
-         the ssh-agent{hint}; run 'ssh-add {}' first — {context} never prompts \
-         for a passphrase",
-        path.display(),
-        path.display()
+        "the configured ssh key file is passphrase-protected and no matching key \
+         is loaded in the ssh-agent{hint}; load it with 'ssh-add' first — {context} \
+         never prompts for a passphrase"
     )
 }
 
@@ -618,8 +617,34 @@ mod tests {
         };
         let msg = e.to_string();
         assert!(msg.contains("passphrase-protected"));
-        assert!(msg.contains("no /x/id_rsa.pub found"));
+        assert!(msg.contains("no .pub file beside it"));
         assert!(msg.contains("teregen auth never prompts"));
+    }
+
+    /// These messages reach MCP replies, where the key path must not show.
+    #[test]
+    fn key_file_errors_leave_the_path_out() {
+        let path = PathBuf::from("/x/id_rsa");
+        for e in [
+            SshSigError::PassphraseProtected {
+                path: path.clone(),
+                hint_available: false,
+                context: "teregen auth",
+            },
+            SshSigError::PassphraseProtected {
+                path: path.clone(),
+                hint_available: true,
+                context: "teregen auth",
+            },
+            SshSigError::UnusableKeyFile {
+                path,
+                source: ssh_key::Error::Crypto,
+            },
+        ] {
+            let msg = e.to_string();
+            assert!(msg.contains("the configured ssh key file"), "{msg}");
+            assert!(!msg.contains("id_rsa"), "{msg}");
+        }
     }
 
     #[test]

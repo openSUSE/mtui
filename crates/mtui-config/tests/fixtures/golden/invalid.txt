@@ -95,6 +95,8 @@ Config {
         "/srv/ok",
     ],
     obs_api_url: "https://api.suse.de",
+    obs_user: None,
+    obs_sshkey: None,
     obs_request_timeout: 600,
     obs_write_timeout: 120,
     command_log_dir: None,

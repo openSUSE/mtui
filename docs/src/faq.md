@@ -202,8 +202,9 @@ so a client polls it instead of holding the template's lock while it waits.
 
 ## Where do OBS/Gitea credentials come from?
 
-- **OBS/IBS**: from your `oscrc`, located like `osc` itself — `$OSC_CONFIG`, then
-  `$XDG_CONFIG_HOME/osc/oscrc`, then `~/.oscrc`. There is no mtui-side path
+- **OBS/IBS**: from `[obs] user` and `[obs] sshkey` in mtui's config. One that is
+  not set is read from your `oscrc`, located like `osc` itself — `$OSC_CONFIG`,
+  then `$XDG_CONFIG_HOME/osc/oscrc`, then `~/.oscrc`. There is no mtui-side path
   option; point `$OSC_CONFIG` at a non-default file. The API to act against is
   `[obs] api_url`.
 - **Gitea**: the `[gitea] token` config option. It is treated as a secret —
@@ -583,7 +584,7 @@ testing**. Widen or filter it:
 ```
 updates --review-group qam-sle --limit 5
 updates -G qam-sle -G qam-teradata                           # either group, one query
-updates --mine                # assigned to your oscrc or Gitea login
+updates --mine                # assigned to your OBS or Gitea login
 updates --status all          # every status and assignee
 updates -F Rating -F 'Assigned Roles' -F 'Unassigned Roles'  # osc-qam field names
 updates --json                # the raw TeReGen rows, for scripting
@@ -699,9 +700,9 @@ under `review` (its `composition` without the `groups` and a missing
 `template` without its lists, which `review_state` serves), and its
 `failures`.
 
-`--mine` asks for the logins your review actions are recorded under: the
-`user` of the oscrc section for `[obs] api_url` (read even when the section
-has no usable `sshkey`, so a password or keyring oscrc works) and, with
+`--mine` asks for the logins your review actions are recorded under:
+`[obs] user`, else the `user` of the oscrc section for `[obs] api_url` (read even
+when the section has no usable `sshkey`, so a password or keyring oscrc works) and, with
 `[gitea] token` set, that token's Gitea login. It never asks for the local
 session user (`[mtui] user`), so a Gitea assignment recorded under that name,
 which `assign` falls back to when it cannot resolve the token's owner, needs

@@ -131,12 +131,12 @@ value verbatim (secrets as `<set>`). A headless client gets only what it needs
 to operate the session: endpoint URLs with embedded userinfo stripped and the
 operational tunables/flags. The no-argument bulk dump is refused headlessly —
 name the attribute(s) explicitly — as are the operator-local values
-(`session_user`, `template_dir`, `refhosts_path`, and a `ssl_verify` CA-bundle
-path; its `true`/`false` form is shown). Values `config show` never lists
+(`session_user`, `template_dir`, `refhosts_path`, `obs_user`, `obs_sshkey`, and a
+`ssl_verify` CA-bundle path; its `true`/`false` form is shown). Values `config show` never lists
 (the oscrc location, the OBS API URL, lock/history paths) reach neither surface
 through this tool.
 
-`whoami` prints the oscrc principal and signing-key fingerprint on both
+`whoami` prints the OBS principal and signing-key fingerprint on both
 surfaces by design: it is the remote auth identity the server sees (not
 operator-local paths), and a refused `assign` or `commit` is triaged against
 it. Key/oscrc/store file paths stay REPL-only. It also prints the process's
@@ -715,8 +715,8 @@ you hold, a `hint: assign --all-groups takes <groups>` line follows.
 
 The read waits at most 10 seconds and never fails the load: a failure or a
 timeout prints `open QAM reviews: not read (<cause>)`. With no OBS credentials
-configured (no oscrc, or no section, `user` or `sshkey` for the API) nothing is
-printed; a configured key or ssh-agent that fails is a `not read` line. A load
+configured (`[obs] user` or `sshkey` is unset and no oscrc section for the API
+supplies it) nothing is printed; a configured key or ssh-agent that fails is a `not read` line. A load
 that fails or is cancelled does not wait for the read. `assign` and `unassign`
 read it again; `approve` and a failed `assign` drop it, since the reviews it
 names have changed. `report_check` (text output) repeats the last read, without contacting

@@ -448,7 +448,8 @@ The `tests/` fixtures are the authority for these formats; treat them as golden.
 Only `edit FILENAME` starts a subprocess: `$EDITOR` (default `vim`). The QAM
 review workflow (`assign`/`unassign`/`approve`/`reject`/`comment`) talks to the
 OBS/IBS API natively, never through an `osc`/`osc-plugin-qam` subprocess (see the
-native OBS backend and `[obs]` config), reading credentials from `oscrc`.
+native OBS backend and `[obs]` config). The login and SSH key come from `[obs] user`
+and `sshkey`, and from `oscrc` for whichever is unset.
 
 ## Further reading
 - `docs/src/architecture.md` — architecture map (crate layout, trait injection,

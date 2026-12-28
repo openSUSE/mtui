@@ -839,7 +839,7 @@ async fn a_refusal_of_every_field_read_still_prints_the_listing() {
         matches!(&err, CommandError::Other(m) if m.starts_with("the -F fields read from OBS \
             are unavailable for 1 shown row: SUSE:Maintenance:1:11 (OBS details unavailable \
             for all 1 shown rows (") && m.contains("returned 500")
-            && m.ends_with("check [obs] api_url and the oscrc credentials)")),
+            && m.ends_with("check [obs] api_url and the OBS credentials)")),
         "{err:?}"
     );
 }

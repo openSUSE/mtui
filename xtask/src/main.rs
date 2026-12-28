@@ -46,7 +46,7 @@ fn print_usage() {
          package         Build a release tarball for a target\n    \
          corpus-survey   Probe the teregen v2 document status of every in-flight update\n    \
          schema-check    Compare the live /api/v2/schema against the committed copy\n    \
-         teregen-login   Mint/reuse a teregen v2 bearer token from your oscrc SSH key\n    \
+         teregen-login   Mint/reuse a teregen v2 bearer token from your OBS SSH key\n    \
          teregen-put     Dev-only probe: PUT a report document via TeregenV2::upload_document\n\n\
          PACKAGE:\n    \
          cargo xtask package --version <VER> --target <TRIPLE> [--bin-dir <DIR>] [--out-dir <DIR>]\n    \
@@ -68,11 +68,11 @@ fn print_usage() {
          TEREGEN-LOGIN:\n    \
          cargo xtask teregen-login [--base <URL>] [--user <NAME>] [--namespace <NS>]\n    \
          \x20   [--no-store] [--no-probe]\n    \
-         Signs teregen's SSH-signature challenge with your oscrc key\n    \
+         Signs teregen's SSH-signature challenge with your OBS key\n    \
          (fingerprint or file), mints (or reuses a cached) bearer token, and\n    \
          probes it with an authenticated GET /schema. Never prints the token.\n    \
-         --base defaults to https://qam.suse.de/api/v2, --user to the oscrc\n    \
-         user, --namespace to teregen-auth. --no-store skips the on-disk\n    \
+         --base defaults to https://qam.suse.de/api/v2, --user to the OBS\n    \
+         login, --namespace to teregen-auth. --no-store skips the on-disk\n    \
          cache; --no-probe skips the GET /schema check after minting.\n\n\
          TEREGEN-PUT:\n    \
          cargo xtask teregen-put --id <RRID> [--base <URL>] [--user <NAME>]\n    \

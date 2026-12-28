@@ -93,6 +93,12 @@ Config {
         "/srv/b/put1",
     ],
     obs_api_url: "https://obs.b.example.com",
+    obs_user: Some(
+        "obs-b",
+    ),
+    obs_sshkey: Some(
+        "SHA256:b",
+    ),
     obs_request_timeout: 40,
     obs_write_timeout: 41,
     command_log_dir: None,

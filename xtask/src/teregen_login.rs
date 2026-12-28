@@ -1,5 +1,5 @@
 //! `cargo xtask teregen-login` — mint (or reuse a cached) teregen v2 bearer
-//! token from the operator's own oscrc SSH key, and probe it against a live
+//! token from the operator's own OBS SSH key, and probe it against a live
 //! authenticated endpoint.
 //!
 //! Never prints the token: only the resolved principal, the key locator, the
@@ -19,7 +19,7 @@ pub const DEFAULT_V2_BASE: &str = crate::corpus_survey::DEFAULT_V2_BASE;
 pub struct LoginArgs {
     /// The teregen v2 base URL.
     pub base: String,
-    /// Override the principal sent to teregen (default: the oscrc user).
+    /// Override the principal sent to teregen (default: the OBS login).
     pub user: Option<String>,
     /// The SSHSIG namespace (default [`DEFAULT_NAMESPACE`]) — override to
     /// `--namespace wrong-namespace` to run the deliberate-negative probe.
@@ -65,19 +65,19 @@ impl LoginArgs {
     }
 }
 
-/// Run `cargo xtask teregen-login`: resolve the oscrc identity, mint/reuse a
+/// Run `cargo xtask teregen-login`: resolve the OBS identity, mint/reuse a
 /// token, and (unless `--no-probe`) exercise it against `GET /schema`.
 ///
 /// # Errors
 ///
-/// Returns an error if oscrc credentials cannot be read, the HTTP client
+/// Returns an error if the OBS credentials cannot be read, the HTTP client
 /// cannot be built, or minting the token fails (including the deliberate
 /// `--namespace wrong-namespace` negative case, which fails here with a `401`
 /// — the probe step is never reached).
 pub async fn run(args: &LoginArgs, verify: VerifyPolicy) -> Result<()> {
     let config = mtui_config::Config::load(None);
-    let creds = oscrc::read_credentials(&config.obs_api_url)
-        .context("reading oscrc SSH-signature credentials")?;
+    let creds =
+        oscrc::read_credentials(&config).context("reading the OBS SSH-signature credentials")?;
     let principal = args.user.clone().unwrap_or_else(|| creds.user.clone());
 
     println!("principal:    {principal}");
@@ -85,7 +85,7 @@ pub async fn run(args: &LoginArgs, verify: VerifyPolicy) -> Result<()> {
         (Some(path), _) => println!("key:          {} (file)", path.display()),
         (None, Some(fingerprint)) => println!("key:          {fingerprint} (ssh-agent)"),
         (None, None) => bail!(
-            "oscrc [{}] has neither sshkey_path nor sshkey_fingerprint",
+            "the OBS login for {} has neither sshkey_path nor sshkey_fingerprint",
             config.obs_api_url
         ),
     }
