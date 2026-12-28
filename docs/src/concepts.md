@@ -487,6 +487,11 @@ the reboot is the `reboot` command's: that one, and the pool claim after any
 reboot, are taken again once the host is back. When the host does not come back,
 the line names whichever of them could not be read.
 
+Before dispatch, [`reboot`](cli.md#reboot) locks every selected host and refuses
+the whole selection if another owner holds any of them. After reconnect it
+releases its temporary locks, restores existing reservations and the PI testing
+lock, and reports any lock it cannot re-take.
+
 Each lock file holds exactly one line, `timestamp:user:pid[:comment]` (Unix
 seconds, user name, numeric process id, optional free text that may contain
 colons). A pool claim's comment is `mtui pool <RRID> [<owner>]`. A missing file
@@ -782,15 +787,6 @@ adds a `pool` key (the RRID the claim names, or `null` when unclaimed),
 `lock_holder` (`user`, `since`, `comment`) and `pool_holder` (`user`,
 `since`); each holder is `null` when nothing is held or the lock file is
 invalid. `pool` and `locked+pool` are table-only labels.
-
-[`reboot`](cli.md#reboot) takes an operation lock on every selected host before
-it reboots any of them. If another tester holds any selected host, or an
-operation lock cannot be acquired, it refuses the whole selection and names
-the blocked host. Locks taken only to serialize the reboot are released after
-the reboot; pre-existing comment-marked reservations and a Product
-Increment's testing lock are restored when the host reconnects. Hosts that do
-not reconnect keep the local hold record for later cleanup, and any reservation
-that could not be restored is reported.
 
 A host that a template of this mtui process holds without a claim on the host
 itself, for example after `unlock --pool`, is refused by any other template's

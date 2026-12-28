@@ -36,7 +36,7 @@ impl Command for Reboot {
 
     fn about(&self) -> Option<&'static str> {
         Some(
-            "Locks every selected reference host before rebooting any, then reconnects them once they are back up.",
+            "Locks all selected hosts first; refuses the entire reboot if another owner holds one.",
         )
     }
 
@@ -82,19 +82,16 @@ impl Command for Reboot {
         let session_user = session.config.session_user.clone();
         let relock = session.metadata().base().lock_comment.clone();
         let targets = session.targets_mut();
-        // Only locks absent before this command are temporary. Preserve an
-        // unmarked lock already held by this target just as reboot_selected
-        // preserved it before reboot acquired its own serialization lock.
-        let temporary: std::collections::BTreeSet<String> = selected
-            .iter()
-            .filter(|host| {
-                targets
-                    .get(host)
-                    .is_some_and(|target| !target.holds_operation_lock())
-            })
-            .cloned()
-            .collect();
         let lock_outcomes = targets.lock("", Some(&selected)).await;
+        // Only hosts that actually hold an unmarked operation lock are temporary.
+        // This includes a temporary lock retained after an earlier failed reconnect,
+        // while comment-marked reservations stay persistent.
+        let mut temporary = selected.clone();
+        temporary.retain(|host| {
+            targets
+                .get(host)
+                .is_some_and(|target| target.holds_unmarked_operation_lock())
+        });
         let mut blocked = Vec::new();
         let mut lock_lines = Vec::new();
         for (host, outcome) in &lock_outcomes {
@@ -134,7 +131,7 @@ impl Command for Reboot {
         }
 
         let report = targets
-            .reboot_selected("reboot", &relock, &selected, &temporary)
+            .reboot_selected_with_temporary_locks("reboot", &relock, &selected, &temporary)
             .await;
         lock_lines.extend(report.lost_holds.iter().map(|loss| loss.describe()));
         // Release only temporary locks still owned by this target. A PI
@@ -411,10 +408,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_reconnect_temporary_lock_is_released_on_the_next_reboot() {
+        use crate::commands::testkit::session_with_targets;
+        use mtui_hosts::{MockConnection, Target};
+        use mtui_types::enums::TargetState;
+        use mtui_types::hostlog::CommandLog;
+
+        let conn = MockConnection::new("h1")
+            .with_default(CommandLog::new("", "", "", 0, 0))
+            .with_changing_boot_id()
+            .failing_reconnect()
+            .failing_first_sftp_removes(1);
+        let target = Target::with_connection("h1", TargetState::Enabled, Box::new(conn.clone()));
+        let (mut session, _buf) = session_with_targets("SUSE:Maintenance:1:1", vec![target]);
+
+        assert!(
+            Reboot
+                .call(&mut session, &matches(&Reboot, &[]))
+                .await
+                .is_err()
+        );
+        assert!(conn.file_contents(OP_LOCK_PATH).is_some());
+        assert!(
+            session
+                .targets_mut()
+                .get_mut("h1")
+                .unwrap()
+                .holds_unmarked_operation_lock(),
+            "failed first cleanup must retain the temporary local hold"
+        );
+
+        assert!(
+            Reboot
+                .call(&mut session, &matches(&Reboot, &[]))
+                .await
+                .is_err()
+        );
+        assert!(conn.file_contents(OP_LOCK_PATH).is_none());
+        assert!(
+            !session
+                .targets_mut()
+                .get_mut("h1")
+                .unwrap()
+                .holds_operation_lock(),
+            "a retained temporary hold must be cleaned on the next reboot"
+        );
+    }
+
+    #[tokio::test]
     async fn reboot_preserves_an_existing_comment_marked_operation_lock() {
         use crate::commands::testkit::session_with_targets;
+        use mtui_hosts::{MockConnection, Target};
+        use mtui_types::enums::TargetState;
+        use mtui_types::hostlog::CommandLog;
 
-        let (mut target, conn) = booting_host("h1");
+        let conn = MockConnection::new("h1")
+            .with_default(CommandLog::new("", "", "", 0, 0))
+            .with_changing_boot_id()
+            .with_fire_and_forget_wipe(OP_LOCK_PATH);
+        let mut target =
+            Target::with_connection("h1", TargetState::Enabled, Box::new(conn.clone()));
         target.lock("operator hold").await.unwrap();
         let (mut session, _buf) = session_with_targets("SUSE:Maintenance:1:1", vec![target]);
 
@@ -482,10 +535,75 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reboot_preserves_an_existing_unmarked_operation_lock() {
+    async fn reboot_restores_comment_reservation_after_lock_write_error_left_no_hold() {
         use crate::commands::testkit::session_with_targets;
+        use mtui_hosts::{MockConnection, Target};
+        use mtui_types::enums::TargetState;
+        use mtui_types::hostlog::CommandLog;
 
-        let (mut target, _conn) = booting_host("h1");
+        let conn = MockConnection::new("h1")
+            .with_default(CommandLog::new("", "", "", 0, 0))
+            .with_changing_boot_id()
+            .with_fire_and_forget_wipe(OP_LOCK_PATH);
+        let creating = conn
+            .clone()
+            .with_exclusive_write_unanswered(OP_LOCK_PATH)
+            .with_open_error_after_create(OP_LOCK_PATH);
+        let mut earlier = Target::with_connection("h1", TargetState::Enabled, Box::new(creating));
+        earlier
+            .lock("operator hold")
+            .await
+            .expect_err("the lock request's reply and recovery read fail");
+        assert!(
+            !earlier.holds_operation_lock(),
+            "the failed lock call left no local hold"
+        );
+        assert!(
+            String::from_utf8(conn.file_contents(OP_LOCK_PATH).unwrap())
+                .unwrap()
+                .contains("operator hold"),
+            "the reservation write reached the host"
+        );
+
+        let mut target =
+            Target::with_connection("h1", TargetState::Enabled, Box::new(conn.clone()));
+        target.inherit_unwritten(&mut earlier);
+        assert!(
+            !target.holds_operation_lock(),
+            "transferring the landed write must not invent a local hold"
+        );
+
+        let (mut session, _buf) = session_with_targets("SUSE:Maintenance:1:1", vec![target]);
+        Reboot
+            .call(&mut session, &matches(&Reboot, &[]))
+            .await
+            .expect("the landed reservation is recognized and rebooted safely");
+
+        assert_eq!(conn.fired_commands(), ["reboot"]);
+        let target = session.targets_mut().get_mut("h1").unwrap();
+        assert!(target.holds_operation_lock());
+        let lock_line = String::from_utf8(conn.file_contents(OP_LOCK_PATH).unwrap())
+            .expect("reboot restored a UTF-8 lock line");
+        assert_eq!(
+            lock_line.splitn(4, ':').nth(3),
+            Some("operator hold"),
+            "reboot restored the existing reservation"
+        );
+    }
+
+    #[tokio::test]
+    async fn reboot_releases_an_existing_unmarked_operation_lock_after_wipe() {
+        use crate::commands::testkit::session_with_targets;
+        use mtui_hosts::{MockConnection, Target};
+        use mtui_types::enums::TargetState;
+        use mtui_types::hostlog::CommandLog;
+
+        let conn = MockConnection::new("h1")
+            .with_default(CommandLog::new("", "", "", 0, 0))
+            .with_changing_boot_id()
+            .with_fire_and_forget_wipe(OP_LOCK_PATH);
+        let mut target =
+            Target::with_connection("h1", TargetState::Enabled, Box::new(conn.clone()));
         target.lock("").await.unwrap();
         let (mut session, _buf) = session_with_targets("SUSE:Maintenance:1:1", vec![target]);
 
@@ -495,14 +613,14 @@ mod tests {
             .unwrap();
 
         assert!(
-            session
+            !session
                 .targets_mut()
                 .get_mut("h1")
                 .unwrap()
-                .is_locked()
-                .await
-                .unwrap()
+                .holds_operation_lock(),
+            "temporary unmarked operation lock must be released after reconnect"
         );
+        assert!(conn.file_contents(OP_LOCK_PATH).is_none());
     }
 
     #[tokio::test]
@@ -556,42 +674,47 @@ mod tests {
         let args = matches(&Reboot, &[]);
         Reboot.call(&mut session, &args).await.unwrap();
 
-        let out = buf.contents();
-        assert!(out.contains("rebooted & reconnected"), "{out}");
-        assert!(
-            out.contains("reboot cleared the operation lock")
-                && out.contains("operator hold")
-                && out.contains("alice"),
-            "lost hold named on the display: {out}"
+        assert_eq!(
+            buf.contents(),
+            "h1: rebooted & reconnected\n\
+             h1: reboot cleared the operation lock (operator hold); h1 is locked by alice (busy).\n"
         );
     }
 
     #[tokio::test]
     async fn a_testing_lock_that_is_not_re_applied_is_named() {
-        use mtui_hosts::{MockConnection, TARGET_LOCK_PATH, Target};
+        use mtui_hosts::{HostsGroup, MockConnection, TARGET_LOCK_PATH, Target};
         use mtui_types::enums::TargetState;
         use mtui_types::hostlog::CommandLog;
-
-        use crate::commands::testkit::session_with_targets;
 
         let conn = MockConnection::new("h1")
             .with_default(CommandLog::new("", "", "", 0, 0))
             .with_changing_boot_id()
-            .with_fire_and_forget_plant(TARGET_LOCK_PATH, b"1700000000:alice:4242:busy".to_vec());
+            .with_exclusive_write_error(TARGET_LOCK_PATH);
         let target = Target::with_connection("h1", TargetState::Enabled, Box::new(conn));
-        let (mut session, buf) = session_with_targets("SUSE:PI:1.2:5", vec![target]);
-        session.metadata_mut().base_mut().lock_comment = "testing of SUSE:PI:1.2:5".to_owned();
+        let mut targets = HostsGroup::new(vec![target], false);
+        let selected = std::collections::BTreeSet::from(["h1".to_owned()]);
+        let report = targets
+            .reboot_selected_with_temporary_locks(
+                "reboot",
+                "testing of SUSE:PI:1.2:5",
+                &selected,
+                &selected,
+            )
+            .await;
 
-        Reboot
-            .call(&mut session, &matches(&Reboot, &[]))
-            .await
-            .unwrap();
-
+        assert!(report.outcomes["h1"].is_ok());
         assert_eq!(
-            buf.contents(),
-            "h1: rebooted & reconnected\n\
-             h1: re-take of the operation lock (testing of SUSE:PI:1.2:5) failed; h1 is locked by \
-             alice (busy).; the host may be unlocked\n"
+            report
+                .lost_holds
+                .iter()
+                .map(|loss| loss.describe())
+                .collect::<Vec<_>>(),
+            [
+                "h1: re-take of the operation lock (testing of SUSE:PI:1.2:5) failed; sftp error on \
+                 h1: scripted exclusive-create failure: /var/lock/mtui.lock; the host may be \
+                 unlocked"
+            ]
         );
     }
 
