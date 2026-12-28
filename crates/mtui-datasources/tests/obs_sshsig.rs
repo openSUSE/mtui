@@ -145,9 +145,9 @@ fn agent_path_packs_the_same_blob_as_the_file_path() {
 /// Decode a raw (armorless) base64 SSHSIG blob back into an [`SshSig`].
 fn decode_sshsig(blob_b64: &str) -> SshSig {
     use base64ct::{Base64, Encoding as _};
-    use ssh_key::encoding::Decode;
+    use ssh_key::encoding::{Decode, Decoder};
     let bytes = Base64::decode_vec(blob_b64).expect("valid base64");
-    SshSig::decode(&mut bytes.as_slice()).expect("valid SSHSIG blob")
+    SshSig::decode(&mut Decoder::new(bytes.as_slice()).unwrap()).expect("valid SSHSIG blob")
 }
 
 /// A pub-key helper used to assert the fixtures line up (not strictly needed,

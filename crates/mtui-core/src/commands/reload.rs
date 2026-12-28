@@ -231,7 +231,7 @@ mod tests {
         let result = ReloadProducts.call(&mut session, &args).await;
 
         assert!(result.is_err(), "{result:?}");
-        let shown = "/etc/products.d/SLES.prod: product XML parse error: ill-formed document: \
+        let shown = "/etc/products.d/SLES.prod: product XML parse error: ill-formed XML: \
                      expected `</product>`, but `</x h9: ok";
         assert_eq!(
             buf.contents(),

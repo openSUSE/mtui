@@ -225,7 +225,7 @@ nu-ansi-term = "0.50"
 # terminal color (CommandPromptDisplay) — supports_color-gated ANSI wrapping
 owo-colors = "4"
 # XML parsing for /etc/products.d/*.prod product files (host system parser).
-quick-xml = "0.42"
+quick-xml = "0.43"
 # random shuffle of per-slot pool candidates so load spreads across
 # interchangeable refhosts (upstream `random.shuffle`); test-seamed for
 # determinism.
@@ -236,7 +236,7 @@ rand = "0.10"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm_0_29"] }
 # Multi-line input widget for the editor's free-text fields.
 ratatui-textarea = { version = "0.9", default-features = false, features = ["crossterm"] }
-reedline = "0.53"
+reedline = "0.54"
 # regex — SMELT testplatform grammar parsing (refhost Attributes::from_testplatform)
 regex = "1"
 # http
@@ -271,7 +271,7 @@ rmcp = {
 # pick an older release would silently reintroduce the leak.
 ruoqa = "0.4"
 # ssh
-russh = "0.65.4"
+russh = "0.67.1"
 russh-sftp = "4"
 # zstd-compressed rpm-md primary metadata (`show_update_repos --check`): pure
 # Rust, so the static binaries gain no C library. `hash` computes the frame
@@ -300,7 +300,7 @@ serde_path_to_error = "0.1"
 # serde_yaml is archived (0.9.34+deprecated, no in-crate upgrade path);
 # serde-saphyr is the maintained, serde-native replacement. It streams and
 # builds no DOM, so rows go through serde_json::Value instead.
-serde-saphyr = "2"
+serde-saphyr = "3"
 # Names the keys of an `mtui.toml` that no option reads, from the same serde
 # derive that loads the file, so the known set cannot drift. dtolnay-owned,
 # depends on serde_core only.

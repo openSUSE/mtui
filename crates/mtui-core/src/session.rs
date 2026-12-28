@@ -8333,7 +8333,7 @@ mod tests {
             buf.contents(),
             format!(
                 "skipped {bad}: products unreadable: sftp error on {bad}: {file}: \
-                 product XML parse error: ill-formed document: expected `</name>`, \
+                 product XML parse error: ill-formed XML: expected `</name>`, \
                  but `</wrong>` was found\n\
                  skipped {odd}: {}\nloaded {rrid} (0 hosts connected)\n",
                 unreadable_products_reason(odd)

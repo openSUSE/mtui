@@ -2887,6 +2887,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   `RUSTSEC-2026-0659`. `p521` (through `russh`) is updated to 0.14.1, fixing
   `RUSTSEC-2026-0662`, which could leak a private key. The yanked `serde`,
   `serde_core`, `serde_derive` and `ecdsa` releases are replaced.
+- `russh` is updated to 0.67.1. A host that presents a different host key when
+  the connection is rekeyed is now rejected (`GHSA-2g9f-8rqf-xc75`), and so
+  are channels the host opens on its own (`GHSA-m769-ww2m-fh88`). The
+  `diffie-hellman-group15-sha512` to `group18-sha512` key exchanges are no
+  longer offered, so a host that accepts only those can no longer be reached.
 
 ## [26.4.1] - 2026-11-25
 

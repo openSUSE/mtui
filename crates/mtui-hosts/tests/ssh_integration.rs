@@ -960,11 +960,10 @@ async fn spawn_server(
     let delay: SharedDelay = Arc::new(Mutex::new(Duration::ZERO));
     let subsystem_count: SharedSubsystemCount = Arc::new(AtomicUsize::new(0));
     let session_count: SharedSessionCount = Arc::new(AtomicUsize::new(0));
-    let config = Arc::new(russh::server::Config {
-        auth_rejection_time: Duration::from_millis(1),
-        keys: vec![HOST_KEY.clone()],
-        ..Default::default()
-    });
+    let mut config = russh::server::Config::default();
+    config.auth_rejection_time = Duration::from_millis(1);
+    config.keys = vec![HOST_KEY.clone()];
+    let config = Arc::new(config);
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
     let port = listener.local_addr().expect("addr").port();
 
@@ -2529,10 +2528,9 @@ impl russh::server::Handler for SilentAuth {
 
 #[tokio::test]
 async fn a_sub_second_auth_timeout_reports_its_budget_in_milliseconds() {
-    let config = Arc::new(russh::server::Config {
-        keys: vec![HOST_KEY.clone()],
-        ..Default::default()
-    });
+    let mut config = russh::server::Config::default();
+    config.keys = vec![HOST_KEY.clone()];
+    let config = Arc::new(config);
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
     let port = listener.local_addr().expect("addr").port();
     tokio::spawn(async move {

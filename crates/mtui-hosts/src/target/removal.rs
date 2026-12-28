@@ -122,7 +122,10 @@ pub fn parse_removals(stdout: &str) -> Result<Vec<String>, String> {
                 }
             }
             Ok(Event::Eof) => break,
-            Err(e) => return Err(format!("malformed XML: {e}")),
+            Err(e) => {
+                let detail = std::error::Error::source(&e).map(|s| format!(": {s}"));
+                return Err(format!("malformed XML: {e}{}", detail.unwrap_or_default()));
+            }
             Ok(_) => {}
         }
     }
@@ -920,7 +923,10 @@ mod tests {
         assert!(parse_removals(cut).is_err());
         assert!(parse_removals("").is_err());
         assert!(parse_removals("ok").is_err());
-        assert!(parse_removals("<stream><to-remove></stream>").is_err());
+        assert_eq!(
+            parse_removals("<stream><to-remove></stream>").unwrap_err(),
+            "malformed XML: ill-formed XML: expected `</to-remove>`, but `</stream>` was found"
+        );
     }
 
     #[test]
