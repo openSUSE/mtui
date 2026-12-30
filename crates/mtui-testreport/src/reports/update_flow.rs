@@ -18,8 +18,9 @@ use std::sync::Arc;
 
 use mtui_hosts::target::{history, removal};
 use mtui_hosts::{
-    CleanupReport, Command, HostError, HostsGroup, LockOutcome, Operation, OperationGroup,
-    RebootFailure, RebootFailureCause, RepoFailure, RepoOp, RepoOutcome, SetRepo, TestRepos,
+    CleanupReport, Command, HostError, HostsGroup, LockOutcome, LostHold, Operation,
+    OperationGroup, RebootFailure, RebootFailureCause, RepoFailure, RepoOp, RepoOutcome, SetRepo,
+    TestRepos,
 };
 use mtui_types::hostlog::Build;
 use mtui_types::package::VersionCheck;
@@ -1012,11 +1013,7 @@ async fn perform_operation_with(
     }
     push_stranded_locks(label, &report.unlock_failures, diagnostics);
 
-    // A hold lost in the reboot gap is degradation, not failure; the re-apply
-    // helper already warned, and the diagnostic is what reaches the display.
-    for loss in &report.lost_holds {
-        diagnostics.push(Diagnostic::degradation(loss.describe()));
-    }
+    append_lost_hold_diagnostics(&report.lost_holds, diagnostics);
 
     // A failed check already excluded its host from the reboot map (see
     // `Operation::run`), so the two lists never double-name the same host.
@@ -1191,6 +1188,14 @@ fn push_stranded_locks(op: &str, failures: &[(String, String)], diagnostics: &mu
     }));
 }
 
+/// One degradation per hold lost in the reboot gap, which is not a failure: the
+/// re-apply helper already warned, and this is what reaches the display.
+fn append_lost_hold_diagnostics(losses: &[LostHold], diagnostics: &mut Vec<Diagnostic>) {
+    for loss in losses {
+        diagnostics.push(Diagnostic::degradation(loss.describe()));
+    }
+}
+
 /// Renders a [`RebootFailure`] as the operator-facing per-host error.
 ///
 /// The causes deliberately read differently: "did not come back" means go find
@@ -1307,9 +1312,7 @@ async fn reboot_transactional(
         return Vec::new();
     }
     let report = OperationGroup::reboot(targets, reboot.into_iter().collect()).await;
-    for loss in &report.lost_holds {
-        diagnostics.push(Diagnostic::degradation(loss.describe()));
-    }
+    append_lost_hold_diagnostics(&report.lost_holds, diagnostics);
     report.failures()
 }
 
