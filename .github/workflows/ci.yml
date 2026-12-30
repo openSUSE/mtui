@@ -140,7 +140,16 @@ jobs:
       - name: Generate coverage
         run: |
           cargo llvm-cov --no-report --workspace --locked
-          cargo llvm-cov report --lcov --output-path lcov.info
+          cargo llvm-cov report --workspace --lcov --output-path lcov.info
+      # Without `--workspace` the report silently covers only the root package.
+      - name: Check coverage report scope
+        run: |
+          for crate in mtui-core mtui-hosts mtui-testreport; do
+            grep -q "^SF:.*/crates/$crate/src/" lcov.info || {
+              echo "::error::lcov.info has no source files from $crate"
+              exit 1
+            }
+          done
       - name: Upload coverage to CodeCov
         uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7
         with:
