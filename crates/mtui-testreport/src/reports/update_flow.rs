@@ -11515,6 +11515,29 @@ pub(crate) mod tests {
         );
     }
 
+    #[test]
+    fn lost_hold_diagnostics_follow_earlier_ones_in_the_order_reported() {
+        let losses = ["h1", "h2"].map(|host| mtui_hosts::LostHold {
+            host: host.to_owned(),
+            kind: mtui_hosts::LostHoldKind::PoolClaim,
+            comment: "held".to_owned(),
+            reason: "taken".to_owned(),
+            proof: mtui_hosts::LostHoldProof::Proven,
+        });
+        let mut diagnostics = vec![Diagnostic::plain("earlier")];
+
+        append_lost_hold_diagnostics(&losses, &mut diagnostics);
+
+        assert_eq!(
+            diagnostics,
+            [
+                Diagnostic::plain("earlier"),
+                Diagnostic::degradation("h1: reboot cleared the pool claim (held); taken"),
+                Diagnostic::degradation("h2: reboot cleared the pool claim (held); taken"),
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn reboot_transactional_reports_a_lost_hold_as_a_diagnostic() {
         // A hold another owner claimed in the reboot gap degrades the run
