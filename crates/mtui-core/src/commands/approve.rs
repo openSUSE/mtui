@@ -227,7 +227,7 @@ impl Command for Approve {
         if revision_given {
             print_revision(session);
         }
-        let content_check = recorded?;
+        let content_policy = recorded?;
 
         let (decided, lines) = publish_approval(
             session,
@@ -235,7 +235,7 @@ impl Command for Approve {
             backend,
             user.as_deref(),
             &groups,
-            content_check,
+            content_policy,
         )
         .await?;
 
@@ -247,17 +247,27 @@ impl Command for Approve {
     }
 }
 
+/// How the content check applies to the approval about to be posted.
+#[derive(Debug, PartialEq, Eq)]
+enum ApprovalContentPolicy {
+    /// `[report] approve_check` is off.
+    Disabled,
+    /// The post must pass the content check under this workflow.
+    Required(Workflow),
+    /// A stored override stands in for the content check.
+    OverrideRecorded,
+}
+
 /// The report writes an approval needs, once the backend pre-flight has
-/// passed: the reviewer, then the override. Returns the workflow the post's
-/// content check must still run under, `None` once an override has recorded
-/// over it.
+/// passed: the reviewer, then the override. Returns the content policy the
+/// post runs under.
 async fn prepare_approval_report(
     session: &mut Session,
     rrid: &RequestReviewID,
     reviewer: Option<ReviewerRecord>,
     override_: Option<Override>,
     live_verdict: bool,
-) -> Result<Option<Workflow>, CommandError> {
+) -> Result<ApprovalContentPolicy, CommandError> {
     if let Some(reviewer) = reviewer {
         reviewer.record(session, live_verdict).await?;
         require_committed_report(session, rrid, "approve")?;
@@ -272,11 +282,14 @@ async fn prepare_approval_report(
                             .to_owned(),
                     ));
                 }
-                None
+                ApprovalContentPolicy::OverrideRecorded
             }
-            OverrideOutcome::NothingOwed => Some(o.workflow),
+            OverrideOutcome::NothingOwed => ApprovalContentPolicy::Required(o.workflow),
         },
-        None => approve_content_check(session),
+        None => approve_content_check(session).map_or(
+            ApprovalContentPolicy::Disabled,
+            ApprovalContentPolicy::Required,
+        ),
     })
 }
 
@@ -288,8 +301,12 @@ async fn publish_approval(
     backend: Backend,
     user: Option<&str>,
     groups: &[String],
-    content_check: Option<Workflow>,
+    content_policy: ApprovalContentPolicy,
 ) -> Result<(Timestamp, Vec<String>), CommandError> {
+    let content_check = match content_policy {
+        ApprovalContentPolicy::Required(workflow) => Some(workflow),
+        ApprovalContentPolicy::Disabled | ApprovalContentPolicy::OverrideRecorded => None,
+    };
     Ok(match backend {
         Backend::Gitea(gitea, head) => {
             require_gitea_verdict_checked(session, rrid, Decision::Approve, content_check).await?;
@@ -3531,6 +3548,47 @@ mod tests {
             );
             assert!(!out.contains("override recorded:"), "{out}");
             assert_eq!(approvals(&gitea).await, 1);
+            teregen.verify().await;
+        }
+
+        /// Preparation tells an approval with the check off from one a stored
+        /// override covers; an override that records nothing keeps the check.
+        #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
+        async fn preparation_names_the_effective_content_policy() {
+            use ApprovalContentPolicy::{Disabled, OverrideRecorded, Required};
+            use mtui_types::Workflow::{Auto, Manual};
+
+            async fn prepare(session: &mut Session, reason: Option<&str>) -> ApprovalContentPolicy {
+                let rrid = require_update(session).unwrap();
+                let override_ = reason.map(|r| prepare_override(session, &rrid, r).unwrap());
+                prepare_approval_report(session, &rrid, None, override_, true)
+                    .await
+                    .unwrap()
+            }
+
+            let gitea = MockServer::start().await;
+            let dir = tempfile::tempdir().unwrap();
+            for (check_on, workflow, reason, puts, want) in [
+                (false, Manual, None, 0, Disabled),
+                (true, Manual, None, 0, Required(Manual)),
+                (true, Auto, Some("the suite is flaky"), 0, Required(Auto)),
+                (true, Manual, Some("openQA covers it"), 1, OverrideRecorded),
+            ] {
+                let teregen = teregen_expecting(puts).await;
+                let (mut session, _buf, _tmp) = override_session(&gitea, &teregen);
+                session.config.report_approve_check = check_on;
+                session.metadata_mut().base_mut().workflow = workflow;
+                let _oscrc = NoOscrc::set_to(&write_oscrc(dir.path(), &teregen));
+                assert_eq!(prepare(&mut session, reason).await, want);
+                teregen.verify().await;
+            }
+
+            let (teregen, mut session, _buf, _tmp) =
+                rerun_session(&gitea, ResponseTemplate::new(304), 0).await;
+            let _oscrc = NoOscrc::set_to(&write_oscrc(dir.path(), &teregen));
+            let reused = prepare(&mut session, Some("openQA covers it")).await;
+            assert_eq!(reused, OverrideRecorded);
             teregen.verify().await;
         }
 
