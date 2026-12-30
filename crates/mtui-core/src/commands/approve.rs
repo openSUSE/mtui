@@ -4906,7 +4906,6 @@ mod tests {
             struct Put {
                 store: Arc<Mutex<Store>>,
                 later: fn(&mut Value),
-                later_etag: &'static str,
             }
 
             impl Respond for Put {
@@ -4927,10 +4926,10 @@ mod tests {
                     } else {
                         serde_json::to_vec(&doc).unwrap()
                     };
-                    store.etag = if first { self.later_etag } else { "\"d\"" };
+                    store.etag = if first { "\"b\"" } else { "\"d\"" };
                     ResponseTemplate::new(202)
                         .set_body_bytes(request.body.clone())
-                        .insert_header("etag", if first { "\"b\"" } else { "\"d\"" })
+                        .insert_header("etag", store.etag)
                 }
             }
 
@@ -4968,7 +4967,7 @@ mod tests {
                 "missing-section /testing/regression",
             ];
 
-            async fn run(forge: Forge, later: fn(&mut Value), later_etag: &'static str) -> Run {
+            async fn run(forge: Forge, later: fn(&mut Value)) -> Run {
                 let id = forge.id();
                 let server = MockServer::start().await;
                 mount_auth_success(&server).await;
@@ -4992,7 +4991,6 @@ mod tests {
                     .respond_with(Put {
                         store: store.clone(),
                         later,
-                        later_etag,
                     })
                     .mount(&server)
                     .await;
@@ -5057,7 +5055,7 @@ mod tests {
                     .await;
 
                 let requests = server.received_requests().await.unwrap();
-                let trace = requests
+                let mut trace: Vec<String> = requests
                     .iter()
                     .map(|r| {
                         let mut line = format!("{} {}", r.method, r.url.path());
@@ -5075,6 +5073,13 @@ mod tests {
                         line
                     })
                     .collect();
+                // The open-reviews read sends these two at once, so either may land first.
+                if let Some(at) = trace
+                    .windows(2)
+                    .position(|w| w == ["GET /group?login=alice", "GET /request/1"])
+                {
+                    trace.swap(at, at + 1);
+                }
                 let read = store
                     .lock()
                     .unwrap()
@@ -5164,7 +5169,7 @@ mod tests {
             #[serial_test::serial(osc_config_env)]
             async fn a_recorded_override_on_the_stored_revision_approves_once() {
                 for forge in [Forge::Gitea, Forge::Obs] {
-                    let run = run(forge, |_| {}, "\"b\"").await;
+                    let run = run(forge, |_| {}).await;
 
                     assert!(run.result.is_ok(), "{forge:?}: {:?}", run.result);
                     assert_recorded(&run);
@@ -5182,7 +5187,7 @@ mod tests {
             #[serial_test::serial(osc_config_env)]
             async fn a_recorded_override_does_not_skip_the_final_verdict() {
                 for forge in [Forge::Gitea, Forge::Obs] {
-                    let run = run(forge, |doc| doc["verdict"] = "FAILED".into(), "\"b\"").await;
+                    let run = run(forge, |doc| doc["verdict"] = "FAILED".into()).await;
 
                     let err = run.result.as_ref().unwrap_err().to_string();
                     assert!(
