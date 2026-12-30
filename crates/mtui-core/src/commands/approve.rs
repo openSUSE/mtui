@@ -4458,6 +4458,43 @@ mod tests {
             assert_eq!(requests.len(), 1);
         }
 
+        /// An approval that records no override posts whatever `ETag` the
+        /// verdict read carries, or none. Mutation caught: requiring a usable
+        /// validator of such an approval.
+        #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
+        async fn an_approval_that_records_no_override_needs_no_usable_etag() {
+            let argvs: [&[&str]; 2] = [&[], &["--override", "the suite is flaky"]];
+            for etag in [None, Some("W/\"stored\""), Some("stored"), Some("")] {
+                for argv in argvs {
+                    let gitea = gitea_approving("abc").await;
+                    let mut read =
+                        ResponseTemplate::new(200).set_body_string(warnings_only(ID, "slfo"));
+                    if let Some(etag) = etag {
+                        read = read.insert_header("etag", etag);
+                    }
+                    let teregen = teregen_answering(ID, "slfo", 0, read).await;
+                    let (mut session, buf, _tmp) = override_session(&gitea, &teregen);
+                    session.metadata_mut().base_mut().workflow = mtui_types::Workflow::Auto;
+                    let dir = tempfile::tempdir().unwrap();
+                    let _oscrc = NoOscrc::set_to(&write_oscrc(dir.path(), &teregen));
+
+                    Approve
+                        .call(&mut session, &matches(&Approve, argv))
+                        .await
+                        .unwrap_or_else(|e| panic!("{etag:?} {argv:?}: {e:?}"));
+
+                    assert_eq!(approvals(&gitea).await, 1, "{etag:?} {argv:?}");
+                    assert_eq!(
+                        buf.contents().contains("the override was not recorded"),
+                        !argv.is_empty(),
+                        "{etag:?} {argv:?}"
+                    );
+                    teregen.verify().await;
+                }
+            }
+        }
+
         /// Warnings never refuse: a copy whose only finding is an install row
         /// approves with the key on. Mutation caught: dropping the error filter.
         #[tokio::test]
