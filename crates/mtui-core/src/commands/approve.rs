@@ -2945,6 +2945,81 @@ mod tests {
             (session, buf, tmp)
         }
 
+        /// TeReGen as it stores the document, starting from a copy under
+        /// `"stored"`: a read serves the stored copy under its tag, and a PUT
+        /// naming that tag stores what it sent, answered and then served
+        /// under the next of its tags (`None`: no `ETag`).
+        #[derive(Clone)]
+        struct Storing(std::sync::Arc<std::sync::Mutex<StoredCopy>>);
+
+        struct StoredCopy {
+            body: Vec<u8>,
+            etag: Option<&'static str>,
+            tags: std::collections::VecDeque<Option<&'static str>>,
+        }
+
+        impl Storing {
+            /// Writes answered under `"fresh"`, then `"fresh-2"`.
+            fn new(body: &str) -> Self {
+                Self::tagged(body, &[Some("\"fresh\""), Some("\"fresh-2\"")])
+            }
+
+            fn tagged(body: &str, tags: &[Option<&'static str>]) -> Self {
+                Self(std::sync::Arc::new(std::sync::Mutex::new(StoredCopy {
+                    body: body.as_bytes().to_vec(),
+                    etag: Some("\"stored\""),
+                    tags: tags.iter().copied().collect(),
+                })))
+            }
+
+            /// Serves `id`'s document, expecting `puts` uploads of it.
+            async fn mount(&self, server: &MockServer, id: &str, puts: u64) {
+                let path = format!("/reports/{id}");
+                Mock::given(method("GET"))
+                    .and(wiremock::matchers::path(path.as_str()))
+                    .respond_with(self.clone())
+                    .mount(server)
+                    .await;
+                Mock::given(method("PUT"))
+                    .and(wiremock::matchers::path(path.as_str()))
+                    .respond_with(self.clone())
+                    .expect(puts)
+                    .mount(server)
+                    .await;
+            }
+        }
+
+        impl wiremock::Respond for Storing {
+            fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+                let mut copy = self.0.lock().unwrap();
+                let mut status = 200;
+                if request.method == wiremock::http::Method::PUT {
+                    let if_match = request.headers.get("if-match").map(|v| v.as_bytes());
+                    if if_match != copy.etag.map(str::as_bytes) {
+                        return ResponseTemplate::new(412);
+                    }
+                    copy.body = request.body.clone();
+                    copy.etag = copy.tags.pop_front().expect("a tag for each write");
+                    status = 202;
+                }
+                let answer = ResponseTemplate::new(status).set_body_bytes(copy.body.clone());
+                match copy.etag {
+                    Some(etag) => answer.insert_header("etag", etag),
+                    None => answer,
+                }
+            }
+        }
+
+        /// [`teregen_expecting`] that stores what it is sent, so the read
+        /// after an upload serves the uploaded copy under the tag it left.
+        async fn teregen_storing(puts: u64) -> MockServer {
+            let server = MockServer::start().await;
+            mount_auth_success(&server).await;
+            let passed = decided_document_json(ID, "slfo", Some(Verdict::Passed), Some("ok"));
+            Storing::new(&passed).mount(&server, ID, puts).await;
+            server
+        }
+
         /// `--override` appends the reason and the errors it overrides to the
         /// top comment, commits it, then approves the copy the content check
         /// refuses. Mutations caught: not recording (no PUT), or keeping the
@@ -2955,7 +3030,7 @@ mod tests {
             use mtui_types::report_document::Req;
 
             let gitea = gitea_approving("abc").await;
-            let teregen = teregen_expecting(1).await;
+            let teregen = teregen_storing(1).await;
             let (mut session, buf, _tmp) = override_session(&gitea, &teregen);
             if let Some(doc) = session.metadata_mut().base_mut().document.as_mut() {
                 doc.comment = Req(Some("tested on h1".to_owned()));
@@ -3207,7 +3282,7 @@ mod tests {
         async fn an_override_does_not_commit_a_dirty_report() {
             for dirty in [true, false] {
                 let gitea = gitea_approving("abc").await;
-                let teregen = teregen_expecting(u64::from(!dirty)).await;
+                let teregen = teregen_storing(u64::from(!dirty)).await;
                 let (mut session, _buf, _tmp) = override_session(&gitea, &teregen);
                 session.metadata_mut().base_mut().document_dirty = dirty;
                 let dir = tempfile::tempdir().unwrap();
@@ -3302,7 +3377,7 @@ mod tests {
                 (true, true, true),
             ] {
                 let gitea = gitea_approving("abc").await;
-                let teregen = teregen_expecting(u64::from(approves)).await;
+                let teregen = teregen_storing(u64::from(approves)).await;
                 let (mut session, _buf, _tmp) = override_session(&gitea, &teregen);
                 session.is_repl = repl;
                 session.config.report_approve_override_mcp = key;
@@ -3405,7 +3480,7 @@ mod tests {
                 ),
             ] {
                 let gitea = gitea_approving("abc").await;
-                let teregen = teregen_expecting(u64::from(refusal.is_none())).await;
+                let teregen = teregen_storing(u64::from(refusal.is_none())).await;
                 let (mut session, _buf, _tmp) = override_session(&gitea, &teregen);
                 let dir = tempfile::tempdir().unwrap();
                 let _oscrc = NoOscrc::set_to(&write_oscrc(dir.path(), &teregen));
@@ -3441,7 +3516,7 @@ mod tests {
         #[serial_test::serial(osc_config_env)]
         async fn an_mcp_override_is_recorded_as_via_mcp() {
             let gitea = gitea_approving("abc").await;
-            let teregen = teregen_expecting(1).await;
+            let teregen = teregen_storing(1).await;
             let (mut session, buf, _tmp) = override_session(&gitea, &teregen);
             session.is_repl = false;
             let dir = tempfile::tempdir().unwrap();
@@ -3477,10 +3552,10 @@ mod tests {
                                        (missing-section /testing/install, missing-section \
                                        /testing/regression): openQA covers it";
 
-        /// [`override_session`] whose loaded comment already holds
-        /// [`STORED_OVERRIDE`], against a TeReGen that answers a read
-        /// conditional on the loaded etag with `conditional` and expects
-        /// `puts` document uploads.
+        /// [`override_session`] whose loaded comment, like TeReGen's stored
+        /// copy, already holds [`STORED_OVERRIDE`], against a TeReGen that
+        /// answers a read conditional on the loaded etag with `conditional`
+        /// and expects `puts` document uploads.
         async fn rerun_session(
             gitea: &MockServer,
             conditional: ResponseTemplate,
@@ -3491,7 +3566,6 @@ mod tests {
             crate::commands::testkit::Buffer,
             tempfile::TempDir,
         ) {
-            use mtui_types::report_document::Req;
             use wiremock::matchers::{header, path as wpath};
 
             let teregen = MockServer::start().await;
@@ -3503,18 +3577,19 @@ mod tests {
                 .with_priority(1)
                 .mount(&teregen)
                 .await;
-            mount_report(
-                &teregen,
+            let mut copy: serde_json::Value = serde_json::from_str(&decided_document_json(
                 ID,
                 "slfo",
-                puts,
-                with_verdict(Some(Verdict::Passed)),
-            )
-            .await;
+                Some(Verdict::Passed),
+                Some("ok"),
+            ))
+            .unwrap();
+            copy["comment"] = format!("ok\n\n{STORED_OVERRIDE}").into();
+            let copy = copy.to_string();
+            Storing::new(&copy).mount(&teregen, ID, puts).await;
             let (mut session, buf, tmp) = override_session(gitea, &teregen);
-            if let Some(doc) = session.metadata_mut().base_mut().document.as_mut() {
-                doc.comment = Req(Some(format!("ok\n\n{STORED_OVERRIDE}")));
-            }
+            session.metadata_mut().base_mut().document =
+                Some(ReportDocument::from_str(&copy).unwrap());
             (teregen, session, buf, tmp)
         }
 
@@ -3651,17 +3726,8 @@ mod tests {
                 .with_priority(1)
                 .mount(&teregen)
                 .await;
-            Mock::given(method("GET"))
-                .and(wpath(format!("/reports/{ID}")))
-                .respond_with(with_verdict(Some(Verdict::Passed)))
-                .mount(&teregen)
-                .await;
-            Mock::given(method("PUT"))
-                .and(wpath(format!("/reports/{ID}")))
-                .respond_with(EchoDocument)
-                .expect(2)
-                .mount(&teregen)
-                .await;
+            let passed = decided_document_json(ID, "slfo", Some(Verdict::Passed), Some("ok"));
+            Storing::new(&passed).mount(&teregen, ID, 2).await;
             let artifact = format!("/reports/{ID}/artifacts/h1.log");
             Mock::given(method("PUT"))
                 .and(wpath(artifact.as_str()))
@@ -3820,28 +3886,10 @@ mod tests {
         #[tokio::test]
         #[serial_test::serial(osc_config_env)]
         async fn a_post_that_fails_after_the_record_leaves_the_line() {
-            use wiremock::matchers::path as wpath;
-
             let gitea = MockServer::start().await;
             gitea_approving_mounts(&gitea, "abc", 500).await;
-            let teregen = MockServer::start().await;
-            mount_auth_success(&teregen).await;
-            Mock::given(method("GET"))
-                .and(wpath(format!("/reports/{ID}")))
-                .respond_with(with_verdict(Some(Verdict::Passed)))
-                .mount(&teregen)
-                .await;
             // Stores what it is sent, so the loaded copy is the uploaded one.
-            Mock::given(method("PUT"))
-                .and(wpath(format!("/reports/{ID}")))
-                .respond_with(|r: &wiremock::Request| {
-                    ResponseTemplate::new(202)
-                        .set_body_bytes(r.body.clone())
-                        .insert_header("etag", "\"fresh\"")
-                })
-                .expect(1)
-                .mount(&teregen)
-                .await;
+            let teregen = teregen_storing(1).await;
             let (mut session, _buf, _tmp) = override_session(&gitea, &teregen);
             let dir = tempfile::tempdir().unwrap();
             let _oscrc = NoOscrc::set_to(&write_oscrc(dir.path(), &teregen));
@@ -3890,7 +3938,7 @@ mod tests {
         #[serial_test::serial(osc_config_env)]
         async fn a_reviewer_and_an_override_are_both_recorded_on_pinned_etags() {
             let gitea = gitea_approving("abc").await;
-            let teregen = teregen_expecting(2).await;
+            let teregen = teregen_storing(2).await;
             let (mut session, _buf, _tmp) = override_session(&gitea, &teregen);
             let dir = tempfile::tempdir().unwrap();
             let _oscrc = NoOscrc::set_to(&write_oscrc(dir.path(), &teregen));
@@ -4090,7 +4138,17 @@ mod tests {
         #[tokio::test]
         #[serial_test::serial(osc_config_env)]
         async fn an_obs_override_records_the_reason_then_accepts_the_review() {
-            let (server, mut session, _tmp) = obs_override(put_ok(OBS_ID, "maintenance"), 1).await;
+            let passed =
+                decided_document_json(OBS_ID, "maintenance", Some(Verdict::Passed), Some("ok"));
+            let teregen = Storing::new(&passed);
+            let (server, mut session, _tmp) = obs_override(teregen.clone(), 1).await;
+            // Reads serve what the PUT stored, not the helper's fixed copy.
+            Mock::given(method("GET"))
+                .and(wiremock::matchers::path(format!("/reports/{OBS_ID}")))
+                .respond_with(teregen)
+                .with_priority(1)
+                .mount(&server)
+                .await;
             let dir = tempfile::tempdir().unwrap();
             let _oscrc = NoOscrc::set_to(&write_oscrc(dir.path(), &server));
 
@@ -4338,7 +4396,7 @@ mod tests {
         #[serial_test::serial(osc_config_env)]
         async fn the_override_names_the_errors_of_the_document_it_uploads() {
             let gitea = gitea_approving("abc").await;
-            let teregen = teregen_expecting(1).await;
+            let teregen = teregen_storing(1).await;
             let (mut session, _buf, _tmp) = override_session(&gitea, &teregen);
             session.metadata_mut().base_mut().document = Some(loaded_with(|_| {}));
             let dir = tempfile::tempdir().unwrap();
@@ -4936,58 +4994,126 @@ mod tests {
                 }
             }
 
-            /// TeReGen's stored copy, and the tag each read of it answered.
-            struct Store {
-                body: Vec<u8>,
-                etag: &'static str,
-                read: Vec<(&'static str, Vec<u8>)>,
+            /// What follows the override's read, which owes `X` on the copy
+            /// tagged `"a"`.
+            #[derive(Clone, Copy)]
+            struct Scenario {
+                /// The loaded copy, like TeReGen's, already holds the override,
+                /// so a `304` to a read conditional on `"a"` confirms it in
+                /// place of a PUT.
+                reuse: bool,
+                /// The tag the override's PUT answers, if any.
+                put: Option<&'static str>,
+                /// Another writer's edit, once the override is confirmed.
+                later: fn(&mut Value),
+                /// The tag TeReGen serves its copy under from then on, if any.
+                after: Option<&'static str>,
             }
 
+            fn unchanged(_: &mut Value) {}
+
+            /// The override written, then answered and stored under `"b"`.
+            const WRITTEN: Scenario = Scenario {
+                reuse: false,
+                put: Some("\"b\""),
+                later: unchanged,
+                after: Some("\"b\""),
+            };
+
+            /// The stored override confirmed by a `304` on `"a"`.
+            const REUSED: Scenario = Scenario {
+                reuse: true,
+                put: None,
+                later: unchanged,
+                after: Some("\"a\""),
+            };
+
+            /// TeReGen's stored copy, and the tag it is served under.
+            struct Store {
+                body: Vec<u8>,
+                etag: Option<&'static str>,
+                /// `(tag, document)` each `200` read answered, in order.
+                read: Vec<(Option<&'static str>, Vec<u8>)>,
+                scenario: Scenario,
+                /// Whether the override's PUT or confirming `304` was answered.
+                confirmed: bool,
+            }
+
+            impl Store {
+                /// The override is confirmed: another writer may now edit.
+                fn confirm(&mut self) {
+                    self.confirmed = true;
+                    let mut doc: Value = serde_json::from_slice(&self.body).unwrap();
+                    let before = doc.clone();
+                    (self.scenario.later)(&mut doc);
+                    if doc != before {
+                        self.body = serde_json::to_vec(&doc).unwrap();
+                    }
+                    self.etag = self.scenario.after;
+                }
+
+                /// Whether `request`'s `header` names the stored tag.
+                fn named_by(&self, request: &Request, header: &str) -> bool {
+                    request
+                        .headers
+                        .get(header)
+                        .is_some_and(|v| Some(v.as_bytes()) == self.etag.map(str::as_bytes))
+                }
+            }
+
+            /// `answer`, carrying `etag` when there is one.
+            fn tagged(answer: ResponseTemplate, etag: Option<&str>) -> ResponseTemplate {
+                match etag {
+                    Some(etag) => answer.insert_header("etag", etag),
+                    None => answer,
+                }
+            }
+
+            /// A read conditional on the stored tag is answered `304`, the
+            /// first one confirming a stored override; any other is served.
             #[derive(Clone)]
             struct Get(Arc<Mutex<Store>>);
 
             impl Respond for Get {
-                fn respond(&self, _: &Request) -> ResponseTemplate {
+                fn respond(&self, request: &Request) -> ResponseTemplate {
                     let mut store = self.0.lock().unwrap();
-                    let answered = (store.etag, store.body.clone());
-                    store.read.push(answered);
-                    ResponseTemplate::new(200)
-                        .set_body_bytes(store.body.clone())
-                        .insert_header("etag", store.etag)
+                    let etag = store.etag;
+                    if store.named_by(request, "if-none-match") {
+                        if !store.confirmed {
+                            store.confirm();
+                        }
+                        return tagged(ResponseTemplate::new(304), etag);
+                    }
+                    let body = store.body.clone();
+                    store.read.push((etag, body.clone()));
+                    tagged(ResponseTemplate::new(200).set_body_bytes(body), etag)
                 }
             }
 
-            /// The override's PUT is stored and answered under `"b"`; `later`
-            /// then replaces the stored copy, as another writer would before
-            /// the next read. A later PUT (the `decided_at` receipt) is stored
-            /// under `"d"` if it names the stored tag.
-            struct Put {
-                store: Arc<Mutex<Store>>,
-                later: fn(&mut Value),
-            }
+            /// A PUT naming the stored tag stores what it sent: the override's
+            /// is answered under the scenario's `put` tag and confirms it; a
+            /// later one (the `decided_at` receipt) is stored under `"d"`.
+            #[derive(Clone)]
+            struct Put(Arc<Mutex<Store>>);
 
             impl Respond for Put {
                 fn respond(&self, request: &Request) -> ResponseTemplate {
-                    let mut store = self.store.lock().unwrap();
-                    let if_match = request.headers.get("if-match");
-                    if if_match.is_none_or(|v| v.as_bytes() != store.etag.as_bytes()) {
+                    let mut store = self.0.lock().unwrap();
+                    if !store.named_by(request, "if-match") {
                         return ResponseTemplate::new(412);
                     }
-                    let first = store.etag == "\"a\"";
-                    let sent: Value = serde_json::from_slice(&request.body).unwrap();
-                    let mut doc = sent.clone();
-                    if first {
-                        (self.later)(&mut doc);
-                    }
-                    store.body = if doc == sent {
-                        request.body.clone()
+                    store.body = request.body.clone();
+                    let answered = if store.confirmed {
+                        store.etag = Some("\"d\"");
+                        store.etag
                     } else {
-                        serde_json::to_vec(&doc).unwrap()
+                        store.confirm();
+                        store.scenario.put
                     };
-                    store.etag = if first { "\"b\"" } else { "\"d\"" };
-                    ResponseTemplate::new(202)
-                        .set_body_bytes(request.body.clone())
-                        .insert_header("etag", store.etag)
+                    tagged(
+                        ResponseTemplate::new(202).set_body_bytes(request.body.clone()),
+                        answered,
+                    )
                 }
             }
 
@@ -4996,19 +5122,19 @@ mod tests {
                 trace: Vec<String>,
                 decisions: usize,
                 /// `(tag, document)` of each read of TeReGen's copy, in order.
-                read: Vec<(&'static str, ReportDocument)>,
-                put: Value,
+                read: Vec<(Option<&'static str>, ReportDocument)>,
+                /// The first document PUT's body, if there was one.
+                put: Option<Value>,
                 recorded_etag: Option<String>,
                 out: String,
             }
 
-            fn first_put(requests: &[Request], id: &str) -> Value {
+            fn first_put(requests: &[Request], id: &str) -> Option<Value> {
                 let path = format!("/reports/{id}");
-                let put = requests
+                requests
                     .iter()
                     .find(|r| r.method == wiremock::http::Method::PUT && r.url.path() == path)
-                    .expect("the override was uploaded");
-                serde_json::from_slice(&put.body).unwrap()
+                    .map(|put| serde_json::from_slice(&put.body).unwrap())
             }
 
             /// The `report_check` errors of `doc`, as `code pointer`.
@@ -5025,7 +5151,7 @@ mod tests {
                 "missing-section /testing/regression",
             ];
 
-            async fn run(forge: Forge, later: fn(&mut Value)) -> Run {
+            async fn run(forge: Forge, scenario: Scenario) -> Run {
                 let id = forge.id();
                 let server = MockServer::start().await;
                 mount_auth_success(&server).await;
@@ -5033,11 +5159,18 @@ mod tests {
                     Forge::Gitea => "slfo",
                     Forge::Obs => "maintenance",
                 };
-                let passed = decided_document_json(id, kind, Some(Verdict::Passed), Some("ok"));
+                let mut copy = decided_document_json(id, kind, Some(Verdict::Passed), Some("ok"));
+                if scenario.reuse {
+                    let mut doc: Value = serde_json::from_str(&copy).unwrap();
+                    doc["comment"] = format!("ok\n\n{STORED_OVERRIDE}").into();
+                    copy = doc.to_string();
+                }
                 let store = Arc::new(Mutex::new(Store {
-                    body: passed.clone().into_bytes(),
-                    etag: "\"a\"",
+                    body: copy.clone().into_bytes(),
+                    etag: Some("\"a\""),
                     read: Vec::new(),
+                    scenario,
+                    confirmed: false,
                 }));
                 Mock::given(method("GET"))
                     .and(wpath(format!("/reports/{id}")))
@@ -5046,10 +5179,7 @@ mod tests {
                     .await;
                 Mock::given(method("PUT"))
                     .and(wpath(format!("/reports/{id}")))
-                    .respond_with(Put {
-                        store: store.clone(),
-                        later,
-                    })
+                    .respond_with(Put(store.clone()))
                     .mount(&server)
                     .await;
                 Mock::given(method("GET"))
@@ -5071,10 +5201,10 @@ mod tests {
                             .and(wpath("/request/1"))
                             .respond_with(ResponseTemplate::new(200).set_body_string(
                                 "<request id='1'><state name='review'/>\
-                                 <review state='accepted' by_group='qam-sle'>\
-                                 <history who='alice' when='2020-01-01T00:00:00'>\
-                                 <description>Review got accepted</description></history></review>\
-                                 <review state='new' by_user='alice'/></request>",
+                                         <review state='accepted' by_group='qam-sle'>\
+                                         <history who='alice' when='2020-01-01T00:00:00'>\
+                                         <description>Review got accepted</description></history></review>\
+                                         <review state='new' by_user='alice'/></request>",
                             ))
                             .mount(&server)
                             .await;
@@ -5092,13 +5222,12 @@ mod tests {
                         session.config.session_user = "tester".to_owned();
                         session.is_repl = true;
                         let tmp = set_bare_report_wd(&mut session);
-                        let base = session.metadata_mut().base_mut();
-                        base.workflow = mtui_types::Workflow::Manual;
-                        base.document = Some(ReportDocument::from_str(&passed).unwrap());
+                        session.metadata_mut().base_mut().workflow = mtui_types::Workflow::Manual;
                         (session, buf, tmp)
                     }
                 };
                 let base = session.metadata_mut().base_mut();
+                base.document = Some(ReportDocument::from_str(&copy).unwrap());
                 base.document_etag = Some("\"a\"".to_owned());
                 // So an accepted approval also writes its `decided_at` receipt.
                 base.statistics_served = true;
@@ -5159,65 +5288,87 @@ mod tests {
                 }
             }
 
-            /// The override was recorded against the copy tagged `"a"`, stored
-            /// under `"b"`, and the gate read it twice.
-            fn assert_recorded(run: &Run) {
-                let comment = run.put["comment"].as_str().unwrap();
-                assert_eq!(untimed(comment), format!("ok\n\n{OVERRIDDEN}"));
-                let line = format!("approve_check override recorded: {OVERRIDDEN}");
-                assert!(run.out.lines().any(|l| l == line), "{}", run.out);
-                let put = run
-                    .trace
-                    .iter()
-                    .position(|l| l.starts_with("PUT "))
-                    .unwrap();
-                assert!(
-                    run.trace[put].ends_with(" if-match=\"a\""),
-                    "{:#?}",
-                    run.trace
-                );
-                assert!(run.read.len() >= 2, "{:#?}", run.trace);
-                assert_eq!(run.read[0].0, "\"a\"");
+            /// The override's read owed `X` on the copy tagged `"a"`, and the
+            /// override was recorded onto it, or with `reuse` found stored on
+            /// it and confirmed.
+            fn assert_confirmed(run: &Run, reuse: bool) {
+                assert!(!run.read.is_empty(), "{:#?}", run.trace);
+                assert_eq!(run.read[0].0, Some("\"a\""));
                 assert_eq!(errors(&run.read[0].1), X);
+                let line = if reuse {
+                    untimed(&format!(
+                        "approve_check override already recorded: {STORED_OVERRIDE}"
+                    ))
+                } else {
+                    let put = run.put.as_ref().expect("the override was uploaded");
+                    let comment = put["comment"].as_str().unwrap();
+                    assert_eq!(untimed(comment), format!("ok\n\n{OVERRIDDEN}"));
+                    let at = run
+                        .trace
+                        .iter()
+                        .position(|l| l.starts_with("PUT "))
+                        .unwrap();
+                    assert!(
+                        run.trace[at].ends_with(" if-match=\"a\""),
+                        "{:#?}",
+                        run.trace
+                    );
+                    format!("approve_check override recorded: {OVERRIDDEN}")
+                };
+                assert!(run.out.lines().any(|l| l == line), "{}", run.out);
             }
 
-            /// Every request of a run, up to the gate's final read and, when
-            /// `decided`, through the decision and its receipt.
-            fn expected_trace(forge: Forge, decided: bool) -> Vec<String> {
+            /// How far a run went after the override was confirmed.
+            #[derive(Debug, Clone, Copy)]
+            enum End {
+                /// Refused on the gate's final read.
+                Read,
+                /// Decided, the `decided_at` receipt sent onto this tag.
+                Decided(&'static str),
+            }
+
+            /// Every request of a run, the override confirmed by a PUT or with
+            /// `reuse` by a `304`, through `end`.
+            fn expected_trace(forge: Forge, reuse: bool, end: End) -> Vec<String> {
                 let report = format!("/reports/{}", forge.id());
                 let get = format!("GET {report}");
+                let auth = ["POST /auth/ssh/challenge", "POST /auth/ssh/verify"].map(str::to_owned);
                 let preflight: &[&str] = match forge {
                     Forge::Gitea => &["GET /api/v1/user", "GET /comments"],
                     Forge::Obs => &["GET /request/1?withfullhistory=1"],
                 };
                 let mut out: Vec<String> = preflight.iter().map(|l| (*l).to_owned()).collect();
-                out.extend([
-                    get.clone(),
-                    "POST /auth/ssh/challenge".to_owned(),
-                    "POST /auth/ssh/verify".to_owned(),
-                    format!("PUT {report} if-match=\"a\""),
-                    format!("GET {report}/mirror"),
-                ]);
+                out.push(get.clone());
+                if reuse {
+                    out.push(format!("{get} if-none-match=\"a\""));
+                } else {
+                    out.extend(auth.clone());
+                    out.extend([
+                        format!("PUT {report} if-match=\"a\""),
+                        format!("GET {report}/mirror"),
+                    ]);
+                }
                 if matches!(forge, Forge::Obs) {
                     out.push("GET /request/1?withfullhistory=1".to_owned());
                 }
-                out.push(get);
-                if decided {
+                out.push(get.clone());
+                if let End::Decided(onto) = end {
                     let post: &[&str] = match forge {
                         Forge::Gitea => &["GET /comments", "GET /", "POST /comments [DECISION]"],
                         Forge::Obs => &[
                             "POST /request/1?cmd=changereviewstate&newstate=accepted&by_user=alice \
-                             [DECISION]",
+                                     [DECISION]",
                             "GET /request/1",
                             "GET /group?login=alice",
                         ],
                     };
                     out.extend(post.iter().map(|l| (*l).to_owned()));
-                    // The `decided_at` receipt.
-                    out.extend([
-                        format!("GET {report}"),
-                        format!("PUT {report} if-match=\"b\""),
-                    ]);
+                    // The `decided_at` receipt, the first write of a reuse.
+                    out.push(get);
+                    if reuse {
+                        out.extend(auth);
+                    }
+                    out.push(format!("PUT {report} if-match={onto}"));
                 }
                 out
             }
@@ -5227,14 +5378,15 @@ mod tests {
             #[serial_test::serial(osc_config_env)]
             async fn a_recorded_override_on_the_stored_revision_approves_once() {
                 for forge in [Forge::Gitea, Forge::Obs] {
-                    let run = run(forge, |_| {}).await;
+                    let run = run(forge, WRITTEN).await;
 
                     assert!(run.result.is_ok(), "{forge:?}: {:?}", run.result);
-                    assert_recorded(&run);
-                    assert_eq!(run.read[1].0, "\"b\"", "{forge:?}");
+                    assert_confirmed(&run, false);
+                    assert_eq!(run.read[1].0, Some("\"b\""), "{forge:?}");
                     assert_eq!(errors(&run.read[1].1), X, "{forge:?}");
                     assert_eq!(run.decisions, 1, "{forge:?}");
-                    assert_eq!(run.trace, expected_trace(forge, true), "{forge:?}");
+                    let trace = expected_trace(forge, false, End::Decided("\"b\""));
+                    assert_eq!(run.trace, trace, "{forge:?}");
                     assert_eq!(run.recorded_etag.as_deref(), Some("\"d\""), "{forge:?}");
                 }
             }
@@ -5244,19 +5396,45 @@ mod tests {
             #[tokio::test]
             #[serial_test::serial(osc_config_env)]
             async fn a_recorded_override_does_not_skip_the_final_verdict() {
+                let failed = Scenario {
+                    later: |doc| doc["verdict"] = "FAILED".into(),
+                    ..WRITTEN
+                };
                 for forge in [Forge::Gitea, Forge::Obs] {
-                    let run = run(forge, |doc| doc["verdict"] = "FAILED".into()).await;
+                    let run = run(forge, failed).await;
 
                     let err = run.result.as_ref().unwrap_err().to_string();
                     assert!(
                         err.contains("has verdict FAILED, not PASSED"),
                         "{forge:?}: {err}"
                     );
-                    assert_recorded(&run);
-                    assert_eq!(run.read[1].0, "\"b\"", "{forge:?}");
+                    assert_confirmed(&run, false);
+                    assert_eq!(run.read[1].0, Some("\"b\""), "{forge:?}");
                     assert_eq!(run.decisions, 0, "{forge:?}");
-                    assert_eq!(run.trace, expected_trace(forge, false), "{forge:?}");
+                    assert_eq!(
+                        run.trace,
+                        expected_trace(forge, false, End::Read),
+                        "{forge:?}"
+                    );
                     assert_eq!(run.recorded_etag.as_deref(), Some("\"b\""), "{forge:?}");
+                }
+            }
+
+            /// A stored override a `304` confirmed covers the copy it
+            /// confirmed, with no write before the decision. Mutation caught:
+            /// the reuse bound to no revision, or to another.
+            #[tokio::test]
+            #[serial_test::serial(osc_config_env)]
+            async fn a_reused_override_on_the_confirmed_revision_approves_once() {
+                for forge in [Forge::Gitea, Forge::Obs] {
+                    let run = run(forge, REUSED).await;
+
+                    assert!(run.result.is_ok(), "{forge:?}: {:?}", run.result);
+                    assert_confirmed(&run, true);
+                    assert_eq!(run.read[1].0, Some("\"a\""), "{forge:?}");
+                    assert_eq!(run.decisions, 1, "{forge:?}");
+                    let trace = expected_trace(forge, true, End::Decided("\"a\""));
+                    assert_eq!(run.trace, trace, "{forge:?}");
                 }
             }
         }
