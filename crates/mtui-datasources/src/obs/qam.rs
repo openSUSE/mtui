@@ -36,7 +36,7 @@ use crate::obs::models::{
 };
 
 use crate::teregen::document::TeregenV2;
-use crate::teregen::verdict::{Decision, verdict_gate};
+use crate::teregen::verdict::{ApprovalRead, Decision, gate, verdict_gate};
 use crate::teregen::{document_viewer_url, report_log_url};
 
 const PREFIX: &str = "[oscqam] ";
@@ -762,9 +762,27 @@ pub async fn approve(
     groups: &[String],
     content_check: Option<Workflow>,
 ) -> Result<ReviewChange, ObsError> {
+    let read = ApprovalRead::Content(content_check);
+    approve_reading(client, v2, fancy_reports_url, rrid, user, groups, read).await
+}
+
+/// [`approve`], its document read needing `read`.
+///
+/// # Errors
+///
+/// As [`approve`], and the revision refusals of `read`.
+pub(crate) async fn approve_reading(
+    client: &ObsClient,
+    v2: &TeregenV2,
+    fancy_reports_url: &str,
+    rrid: &RequestReviewID,
+    user: &str,
+    groups: &[String],
+    read: ApprovalRead<'_>,
+) -> Result<ReviewChange, ObsError> {
     approve_preflight(client, rrid, user, groups).await?;
     if gates_on_report_document(rrid) {
-        verdict_gate(v2, rrid, Decision::Approve, content_check).await?;
+        gate(v2, rrid, Decision::Approve, read).await?;
     }
     let comment = format!(
         "{PREFIX}Approving {rrid} for {user}. Testreport: {}",

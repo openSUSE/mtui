@@ -39,6 +39,7 @@ use crate::obs::gate;
 use crate::obs::oscrc::read_credentials;
 use crate::obs::qam;
 use crate::teregen::document::TeregenV2;
+use crate::teregen::verdict::{ApprovalRead, StrongEtag};
 
 /// A resolved, authenticated OBS client plus the acting user, produced by the
 /// facade's credential/transport build step.
@@ -229,19 +230,45 @@ impl Osc {
         groups: &[String],
         content_check: Option<Workflow>,
     ) -> Result<qam::ReviewChange, ObsError> {
+        self.approve_reading(groups, ApprovalRead::Content(content_check))
+            .await
+    }
+
+    /// [`approve`](Self::approve) over a recorded override: the report
+    /// document must be exactly the `recorded` revision and `PASSED`, with no
+    /// content check. `None` is refused without reading the document.
+    ///
+    /// # Errors
+    ///
+    /// As [`approve`](Self::approve), with [`ObsError::Verdict`] also when the
+    /// revision is another or cannot be verified.
+    pub async fn approve_override(
+        &self,
+        groups: &[String],
+        recorded: Option<&StrongEtag>,
+    ) -> Result<qam::ReviewChange, ObsError> {
+        self.approve_reading(groups, ApprovalRead::Revision(recorded))
+            .await
+    }
+
+    async fn approve_reading(
+        &self,
+        groups: &[String],
+        read: ApprovalRead<'_>,
+    ) -> Result<qam::ReviewChange, ObsError> {
         let cfg = self.config.clone();
         let rrid = self.rrid.clone();
         let groups = groups.to_vec();
         self.run(move |client, user| async move {
             let v2 = TeregenV2::with_client(client.http().clone(), &cfg.teregen_api_v2);
-            qam::approve(
+            qam::approve_reading(
                 &client,
                 &v2,
                 &cfg.fancy_reports_url,
                 &rrid,
                 &user,
                 &groups,
-                content_check,
+                read,
             )
             .await
         })
