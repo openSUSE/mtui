@@ -2053,7 +2053,18 @@ and nothing is written there.
   report directory holds no artifact, uploads nothing; otherwise it uploads
   the copy and every artifact again, as `commit` does, and approves only
   once all are stored, so a re-run after a failed artifact upload retries
-  it. `override` is refused before anything is sent with
+  it. A recorded override (new or already stored) applies only to the report
+  representation TeReGen named with one strong ETag: the one the record's
+  upload returned, or the one that confirmed the stored line. The verdict
+  gate's read must carry the same tag. If the report changed, even by an edit
+  unrelated to the findings, or either tag is missing, weak or otherwise
+  unusable, no approval is posted; reload the template and review the report
+  before approving again. The recorded line can stay on the report when the
+  approval is refused. This compares against that one read only: it is not
+  atomic with the post to OBS or Gitea. When the content check is not what
+  refuses, nothing is recorded and the check runs as usual; an approval
+  without a recorded override needs no ETag. `override` is refused before
+  anything is sent with
   `approve_check` off, with a reason of fewer than 10 non-space characters
   or over 500 characters, or one holding `{{log:`, and on a Product
   Increment.
