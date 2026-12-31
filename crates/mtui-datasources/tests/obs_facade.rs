@@ -19,6 +19,8 @@ use mtui_datasources::http::{HttpClient, VerifyPolicy};
 use mtui_datasources::obs::client::{NoAuth, ObsClient};
 use mtui_datasources::obs::errors::ObsError;
 use mtui_datasources::obs::facade::Osc;
+use mtui_datasources::teregen::VerdictRefusal;
+use mtui_datasources::teregen::verdict::StrongEtag;
 use mtui_types::RequestReviewID;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -223,6 +225,50 @@ async fn approve_happy_path_accepts_via_injected_client() {
 
     let osc = Osc::with_factory(Config::default(), pi_rrid(), factory_for(server.uri()));
     osc.approve(&[], None).await.unwrap();
+}
+
+/// The PI skip is `approve`'s alone: an override approval never posts without
+/// matching its revision. Mutation caught: the skip extended to
+/// `approve_override`, silently dropping the binding.
+#[tokio::test]
+async fn approve_override_does_not_skip_the_document_for_pi() {
+    let server = MockServer::start().await;
+    let request_xml = "<request id='70000'><state name='review'/>\
+         <review state='accepted' by_group='qam-sle'>\
+         <history who='qamuser' when='2020-01-01T00:00:00'>\
+         <description>Review got accepted</description></history></review></request>";
+    Mock::given(method("GET"))
+        .and(path("/request/70000"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(request_xml))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("<status code='ok'/>"))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let mut config = Config::default();
+    config.teregen_api_v2 = server.uri();
+    let osc = Osc::with_factory(config, pi_rrid(), factory_for(server.uri()));
+
+    let err = osc.approve_override(&[], None).await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ObsError::Verdict(VerdictRefusal::RevisionUnverified { .. })
+        ),
+        "{err:?}"
+    );
+
+    let recorded = StrongEtag::parse("\"b\"");
+    let err = osc
+        .approve_override(&[], recorded.as_ref())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, ObsError::Verdict(VerdictRefusal::Unreadable { .. })),
+        "{err:?}"
+    );
 }
 
 /// The pre-report checks of `approve` run on their own and post nothing.

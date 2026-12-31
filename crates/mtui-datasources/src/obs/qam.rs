@@ -781,7 +781,8 @@ pub(crate) async fn approve_reading(
     read: ApprovalRead<'_>,
 ) -> Result<ReviewChange, ObsError> {
     approve_preflight(client, rrid, user, groups).await?;
-    if gates_on_report_document(rrid) {
+    // A revision binding is never skipped, the PI exemption included.
+    if matches!(read, ApprovalRead::Revision(_)) || gates_on_report_document(rrid) {
         gate(v2, rrid, Decision::Approve, read).await?;
     }
     let comment = format!(
