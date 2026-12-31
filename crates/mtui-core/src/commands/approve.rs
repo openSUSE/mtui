@@ -5095,6 +5095,8 @@ mod tests {
                 later: fn(&mut Value),
                 /// The tag TeReGen serves its copy under from then on, if any.
                 after: Option<&'static str>,
+                /// The PR head Gitea reports, against the vetted `PINNED`.
+                head: &'static str,
             }
 
             fn unchanged(_: &mut Value) {}
@@ -5105,6 +5107,7 @@ mod tests {
                 put: Some("\"b\""),
                 later: unchanged,
                 after: Some("\"b\""),
+                head: PINNED,
             };
 
             /// The stored override confirmed by a `304` on `"a"`.
@@ -5113,6 +5116,7 @@ mod tests {
                 put: None,
                 later: unchanged,
                 after: Some("\"a\""),
+                head: PINNED,
             };
 
             /// TeReGen's stored copy, and the tag it is served under.
@@ -5277,9 +5281,9 @@ mod tests {
 
                 let (mut session, buf, _tmp) = match forge {
                     Forge::Gitea => {
-                        gitea_approving_mounts(&server, PINNED, 201).await;
+                        gitea_approving_mounts(&server, scenario.head, 201).await;
                         let (mut session, buf, tmp) = override_session(&server, &server);
-                        // Pins the LGTM to the head, so a moved head is not at play.
+                        // The head the LGTM is pinned to.
                         session.metadata_mut().base_mut().giteacohash = Some(PINNED.to_owned());
                         (session, buf, tmp)
                     }
@@ -5528,6 +5532,58 @@ mod tests {
                         "{forge:?}"
                     );
                     assert_eq!(run.recorded_etag.as_deref(), Some("\"b\""), "{forge:?}");
+                }
+            }
+
+            /// The revision holding does not cover the head: a push after the
+            /// vetting still stops the LGTM, the override left stored. Mutation
+            /// caught: the override path calling the unpinned `approve`.
+            #[tokio::test]
+            #[serial_test::serial(osc_config_env)]
+            async fn a_recorded_override_does_not_approve_a_moved_head() {
+                let moved = Scenario {
+                    head: MOVED,
+                    ..WRITTEN
+                };
+                let run = run(Forge::Gitea, moved).await;
+
+                let err = run.result.as_ref().unwrap_err().to_string();
+                assert_eq!(
+                    err,
+                    format!(
+                        "gitea approve failed: PR head moved from {PINNED} to {MOVED}; review \
+                         the new head, then re-run approve"
+                    )
+                );
+                assert_confirmed(&run, false);
+                assert_eq!(run.decisions, 0);
+                let mut trace = expected_trace(Forge::Gitea, false, End::Read);
+                trace.extend(["GET /comments", "GET /"].map(str::to_owned));
+                assert_eq!(run.trace, trace);
+                assert_eq!(run.recorded_etag.as_deref(), Some("\"b\""));
+            }
+
+            /// A copy that is both another revision and `FAILED` is refused as
+            /// changed: its verdict is not the reviewed report's to fix.
+            /// Mutation caught: the verdict judged before the revision.
+            #[tokio::test]
+            #[serial_test::serial(osc_config_env)]
+            async fn a_later_revision_is_refused_before_its_verdict() {
+                let failed = Scenario {
+                    later: |doc| doc["verdict"] = "FAILED".into(),
+                    after: Some("\"c\""),
+                    ..WRITTEN
+                };
+                for forge in [Forge::Gitea, Forge::Obs] {
+                    let run = run(forge, failed).await;
+
+                    assert_confirmed(&run, false);
+                    assert_eq!(run.read[1].0, Some("\"c\""), "{forge:?}");
+                    assert_eq!(run.read[1].1.verdict.0, Some(Verdict::Failed), "{forge:?}");
+                    assert_eq!(run.decisions, 0, "{forge:?}");
+                    let trace = expected_trace(forge, false, End::Read);
+                    assert_eq!(run.trace, trace, "{forge:?}");
+                    assert_refused(&run, forge, failed, CHANGED);
                 }
             }
 
