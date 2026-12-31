@@ -647,7 +647,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   then posted only on the revision of the report the line was recorded on:
   the verdict check's read of TeReGen's copy must carry the strong `ETag`
   the record's upload left, or the one that confirmed the stored line.
-  Otherwise nothing is posted and no `decided_at` is stamped, also when the
+  Otherwise nothing is posted and no `decided_at` is stamped (the recorded
+  line can stay on the report), also when the
   later edit left the errors as they were, or a tag is missing or weak:
   `report document for <RRID> changed after the override was recorded on
   it, so no approval was posted; reload the template and review the report
