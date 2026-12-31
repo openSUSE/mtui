@@ -2903,6 +2903,9 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   are channels the host opens on its own (`GHSA-m769-ww2m-fh88`). The
   `diffie-hellman-group15-sha512` to `group18-sha512` key exchanges are no
   longer offered, so a host that accepts only those can no longer be reached.
+- `zbus`, the D-Bus client behind the opt-in `notify` feature, is updated to
+  6.11.1, fixing `RUSTSEC-2026-0740` (one message could cut the program off
+  from D-Bus or use up its memory).
 
 ## [26.4.1] - 2026-11-25
 
