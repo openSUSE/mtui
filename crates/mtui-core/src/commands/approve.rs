@@ -4179,6 +4179,18 @@ mod tests {
                 .expect(1)
                 .mount(&server)
                 .await;
+            let (session, tmp) = obs_world(&server, accepts).await;
+            (server, session, tmp)
+        }
+
+        /// The OBS half of `server`, `alice` assigned and the accept expected
+        /// `accepts` times, and a session on it holding the `PASSED` copy
+        /// under `"stored"`.
+        async fn obs_world(server: &MockServer, accepts: u64) -> (Session, tempfile::TempDir) {
+            use wiremock::matchers::path as wpath;
+
+            let passed =
+                decided_document_json(OBS_ID, "maintenance", Some(Verdict::Passed), Some("ok"));
             Mock::given(method("GET"))
                 .and(wpath("/request/1"))
                 .respond_with(ResponseTemplate::new(200).set_body_string(
@@ -4188,13 +4200,13 @@ mod tests {
                      <description>Review got accepted</description></history></review>\
                      <review state='new' by_user='alice'/></request>",
                 ))
-                .mount(&server)
+                .mount(server)
                 .await;
             Mock::given(method("POST"))
                 .and(wpath("/request/1"))
                 .respond_with(ResponseTemplate::new(200).set_body_string("<status code='ok'/>"))
                 .expect(accepts)
-                .mount(&server)
+                .mount(server)
                 .await;
             let (mut session, _buf) = session_with_hosts(OBS_ID, &["h1"], "ok");
             session.config.obs_api_url = server.uri();
@@ -4208,7 +4220,7 @@ mod tests {
             base.workflow = mtui_types::Workflow::Manual;
             base.document = Some(ReportDocument::from_str(&passed).unwrap());
             base.document_etag = Some("\"stored\"".to_owned());
-            (server, session, tmp)
+            (session, tmp)
         }
 
         const OBS_ID: &str = "SUSE:Maintenance:1:1";
@@ -4286,6 +4298,220 @@ mod tests {
 
             assert!(
                 matches!(&err, CommandError::Cancelled(m) if m == CANCELLED_AFTER_RECORD),
+                "{err:?}"
+            );
+            server.verify().await;
+        }
+
+        /// [`obs_override`] over a TeReGen that stores what it is sent,
+        /// expecting `puts` uploads.
+        async fn obs_storing(puts: u64, accepts: u64) -> (MockServer, Session, tempfile::TempDir) {
+            let server = MockServer::start().await;
+            mount_auth_success(&server).await;
+            let passed =
+                decided_document_json(OBS_ID, "maintenance", Some(Verdict::Passed), Some("ok"));
+            Storing::new(&passed).mount(&server, OBS_ID, puts).await;
+            let (session, tmp) = obs_world(&server, accepts).await;
+            (server, session, tmp)
+        }
+
+        /// The `If-Match` of each upload of `id`'s document, in order.
+        async fn if_matches(server: &MockServer, id: &str) -> Vec<String> {
+            let path = format!("/reports/{id}");
+            server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|r| r.method == wiremock::http::Method::PUT && r.url.path() == path)
+                .map(|r| r.headers["if-match"].to_str().unwrap().to_owned())
+                .collect()
+        }
+
+        /// On OBS too the approval binds to the revision the second write
+        /// left. Mutation caught: the first write's revision, the reviewer's, bound.
+        #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
+        async fn an_obs_reviewer_and_override_bind_the_last_write() {
+            let (server, mut session, _tmp) = obs_storing(2, 1).await;
+            let dir = tempfile::tempdir().unwrap();
+            let _oscrc = NoOscrc::set_to(&write_oscrc(dir.path(), &server));
+
+            Approve
+                .call(
+                    &mut session,
+                    &matches(
+                        &Approve,
+                        &["--reviewer", "alice", "--override", "openQA covers it"],
+                    ),
+                )
+                .await
+                .unwrap();
+
+            assert_eq!(
+                if_matches(&server, OBS_ID).await,
+                ["\"stored\"", "\"fresh\""]
+            );
+            server.verify().await;
+        }
+
+        /// An override of a copy owing nothing records nothing, and OBS still
+        /// runs the content check on its own read. Mutation caught: the check
+        /// dropped once `--override` was given.
+        #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
+        async fn an_unnecessary_obs_override_keeps_the_content_check() {
+            let (server, mut session, _tmp) = obs_storing(0, 1).await;
+            session.metadata_mut().base_mut().workflow = mtui_types::Workflow::Auto;
+            let dir = tempfile::tempdir().unwrap();
+            let _oscrc = NoOscrc::set_to(&write_oscrc(dir.path(), &server));
+            Approve
+                .call(
+                    &mut session,
+                    &matches(&Approve, &["--override", "openQA covers it"]),
+                )
+                .await
+                .unwrap();
+            server.verify().await;
+
+            let (server, mut session, _tmp) = obs_storing(0, 0).await;
+            let mut clean: serde_json::Value =
+                serde_json::from_str(&warnings_only(OBS_ID, "maintenance")).unwrap();
+            clean["testing"]["regression"] =
+                serde_json::json!({"verdict": "PASSED", "comment": "ran the suite"});
+            Mock::given(method("GET"))
+                .and(wiremock::matchers::path(format!("/reports/{OBS_ID}")))
+                .respond_with(stored(&clean.to_string()))
+                .up_to_n_times(1)
+                .with_priority(1)
+                .mount(&server)
+                .await;
+            let _oscrc = NoOscrc::set_to(&write_oscrc(dir.path(), &server));
+            let err = Approve
+                .call(
+                    &mut session,
+                    &matches(&Approve, &["--override", "openQA covers it"]),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&err, CommandError::Other(m)
+                    if m.starts_with("obs approve failed: ") && m.contains("still owes 2 errors")),
+                "{err:?}"
+            );
+            server.verify().await;
+        }
+
+        /// Mutation caught: OBS accepting despite a failed record.
+        #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
+        async fn an_obs_override_that_cannot_be_recorded_approves_nothing() {
+            let (server, mut session, _tmp) = obs_override(ResponseTemplate::new(412), 0).await;
+            let dir = tempfile::tempdir().unwrap();
+            let _oscrc = NoOscrc::set_to(&write_oscrc(dir.path(), &server));
+
+            let err = Approve
+                .call(
+                    &mut session,
+                    &matches(&Approve, &["--override", "openQA covers it"]),
+                )
+                .await
+                .unwrap_err();
+
+            assert!(
+                matches!(&err, CommandError::Other(m)
+                    if m.starts_with("failed to record the override on teregen, not approving: ")),
+                "{err:?}"
+            );
+            server.verify().await;
+        }
+
+        /// A refused accept is an error that leaves the line and writes no
+        /// `decided_at`: one upload only. Mutations caught: the failure
+        /// swallowed, or the receipt sent before the accept.
+        #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
+        async fn an_obs_post_that_fails_after_the_record_leaves_the_line() {
+            let (server, mut session, _tmp) = obs_storing(1, 0).await;
+            session.metadata_mut().base_mut().statistics_served = true;
+            Mock::given(method("POST"))
+                .and(wiremock::matchers::path("/request/1"))
+                .respond_with(ResponseTemplate::new(403))
+                .with_priority(1)
+                .expect(1)
+                .mount(&server)
+                .await;
+            let dir = tempfile::tempdir().unwrap();
+            let _oscrc = NoOscrc::set_to(&write_oscrc(dir.path(), &server));
+
+            let err = Approve
+                .call(
+                    &mut session,
+                    &matches(&Approve, &["--override", "openQA covers it"]),
+                )
+                .await
+                .unwrap_err();
+
+            assert!(
+                matches!(&err, CommandError::Other(m) if m.starts_with("obs approve failed: ")),
+                "{err:?}"
+            );
+            let base = session.metadata().base();
+            let comment = base.document.as_ref().unwrap().comment.0.as_deref();
+            assert_eq!(untimed(comment.unwrap()), format!("ok\n\n{OVERRIDDEN}"));
+            server.verify().await;
+        }
+
+        /// [`Storing`] that cancels on a read of an uploaded copy: on OBS, the
+        /// gate's read just before the accept.
+        struct CancelOnRereading(Storing, tokio_util::sync::CancellationToken);
+
+        impl wiremock::Respond for CancelOnRereading {
+            fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+                if self.0.0.lock().unwrap().etag != Some("\"stored\"") {
+                    self.1.cancel();
+                }
+                self.0.respond(request)
+            }
+        }
+
+        /// A cancel during the gate's read of the recorded revision posts
+        /// nothing on OBS. Mutation caught: the accept sent regardless of the
+        /// session's token.
+        #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
+        async fn a_cancel_during_the_obs_override_verdict_read_posts_nothing() {
+            let server = MockServer::start().await;
+            mount_auth_success(&server).await;
+            let (mut session, _tmp) = obs_world(&server, 0).await;
+            let passed =
+                decided_document_json(OBS_ID, "maintenance", Some(Verdict::Passed), Some("ok"));
+            let copy = Storing::new(&passed);
+            let path = format!("/reports/{OBS_ID}");
+            Mock::given(method("GET"))
+                .and(wiremock::matchers::path(path.as_str()))
+                .respond_with(CancelOnRereading(copy.clone(), session.cancel_token()))
+                .mount(&server)
+                .await;
+            Mock::given(method("PUT"))
+                .and(wiremock::matchers::path(path.as_str()))
+                .respond_with(copy)
+                .expect(1)
+                .mount(&server)
+                .await;
+            let dir = tempfile::tempdir().unwrap();
+            let _oscrc = NoOscrc::set_to(&write_oscrc(dir.path(), &server));
+
+            let err = Approve
+                .call(
+                    &mut session,
+                    &matches(&Approve, &["--override", "openQA covers it"]),
+                )
+                .await
+                .unwrap_err();
+
+            assert!(
+                matches!(&err, CommandError::Cancelled(m) if m.starts_with("obs approve stopped")),
                 "{err:?}"
             );
             server.verify().await;
