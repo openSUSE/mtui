@@ -643,7 +643,17 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   TeReGen still holds the loaded copy and the report directory holds no
   artifact, uploads nothing; otherwise it uploads the copy and every
   artifact again, as `commit` does, and approves only once all are stored,
-  so a re-run after a failed artifact upload retries it. The verdict must
+  so a re-run after a failed artifact upload retries it. The approval is
+  then posted only on the revision of the report the line was recorded on:
+  the verdict check's read of TeReGen's copy must carry the strong `ETag`
+  the record's upload left, or the one that confirmed the stored line.
+  Otherwise nothing is posted and no `decided_at` is stamped, also when the
+  later edit left the errors as they were, or a tag is missing or weak:
+  `report document for <RRID> changed after the override was recorded on
+  it, so no approval was posted; reload the template and review the report
+  before approving again`, or `cannot verify that the report document for
+  <RRID> is the revision the override was recorded on, …` without a strong
+  tag. Neither names a tag. The verdict must
   still be `PASSED`; with `approve_check` off, a reason of fewer than 10
   non-space characters or over 500 characters or one holding `{{log:`, or
   on a Product Increment `--override` is refused before anything is sent.
