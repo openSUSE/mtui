@@ -11,7 +11,8 @@ use async_trait::async_trait;
 use clap::{Arg, ArgAction, ArgMatches};
 use mtui_datasources::obs::qam::{AssignOutcome, ReviewChange};
 use mtui_datasources::obs::{ObsError, gates_on_report_document, oscrc};
-use mtui_datasources::teregen::{Decision, TeregenAuth, TeregenV2, verdict_gate};
+use mtui_datasources::teregen::verdict::{StrongEtag, override_verdict_gate};
+use mtui_datasources::teregen::{Decision, TeregenAuth, TeregenV2, VerdictRefusal, verdict_gate};
 use mtui_datasources::{Gitea, GiteaError, Osc, TeReGen, TeReGenError};
 use mtui_types::{RequestReviewID, UpdateSource};
 
@@ -92,14 +93,35 @@ pub(crate) async fn require_gitea_verdict_checked(
         return Ok(());
     }
     let v2 = teregen_reader(session)?;
-    verdict_gate(&v2, rrid, decision, check)
-        .await
-        .map_err(|refusal| {
-            CommandError::Other(format!(
-                "gitea {decision} failed: {}",
-                one_line(&refusal.to_string(), None)
-            ))
-        })?;
+    let read = verdict_gate(&v2, rrid, decision, check).await;
+    gitea_verdict(session, decision, read)
+}
+
+/// [`require_gitea_verdict_checked`] for an approval over a recorded override:
+/// TeReGen's copy must be exactly the `recorded` revision, and `PASSED`. An
+/// override is never recorded on a Product Increment, so nothing is skipped.
+pub(crate) async fn require_gitea_override_verdict(
+    session: &mut Session,
+    rrid: &RequestReviewID,
+    recorded: Option<&StrongEtag>,
+) -> Result<(), CommandError> {
+    let v2 = teregen_reader(session)?;
+    let read = override_verdict_gate(&v2, rrid, recorded).await;
+    gitea_verdict(session, Decision::Approve, read)
+}
+
+/// What a Gitea verdict gate's `read` means for the post.
+fn gitea_verdict(
+    session: &Session,
+    decision: Decision,
+    read: Result<(), VerdictRefusal>,
+) -> Result<(), CommandError> {
+    read.map_err(|refusal| {
+        CommandError::Other(format!(
+            "gitea {decision} failed: {}",
+            one_line(&refusal.to_string(), None)
+        ))
+    })?;
     // A cancel during the read stops the post; a refusal it found outranks it.
     if session.cancel_requested() {
         return Err(CommandError::Cancelled(format!(

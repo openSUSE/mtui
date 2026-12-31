@@ -7,6 +7,7 @@ use async_trait::async_trait;
 use clap::{Arg, ArgAction, ArgMatches};
 use mtui_datasources::obs::gates_on_report_document;
 use mtui_datasources::obs::qam::OpenReview;
+use mtui_datasources::teregen::verdict::StrongEtag;
 use mtui_datasources::teregen::{Decision, DocumentFetch, TeregenV2, VerdictRefusal, verdict_gate};
 use mtui_datasources::{Gitea, GiteaError, HttpClient, Osc, Slack, is_ack_reaction, is_commit_id};
 use mtui_testreport::HashCheck;
@@ -19,8 +20,8 @@ use mtui_types::{RequestReviewID, Workflow};
 use crate::command::{Command, OneTemplate, Scope};
 use crate::commands::apicall::{
     approve_content_check, gitea_client_and_http, is_gitea_workflow, obs_failure, osc_client,
-    require_committed_report, require_gitea_verdict_checked, slow_answer_note, teregen_reader,
-    teregen_v2_writer,
+    require_committed_report, require_gitea_override_verdict, require_gitea_verdict_checked,
+    slow_answer_note, teregen_reader, teregen_v2_writer,
 };
 use crate::commands::commit::{
     RecordError, ReviewAction, ReviewerRecord, has_artifacts, prepare_reviewer,
@@ -77,7 +78,8 @@ enum Backend {
 /// group reviews still open on it; a failed read is reported, not an error.
 /// With `[report] approve_check` on, `--override REASON` approves over the
 /// content check's errors once the reason is committed onto the document's
-/// top comment; a failed record posts nothing.
+/// top comment, and only on the revision that record left; a failed record
+/// posts nothing.
 /// With `--if-revision`, refuses before anything is uploaded or posted unless
 /// the loaded document still has that revision, and prints the revision the
 /// records left before the approval is posted.
@@ -254,8 +256,10 @@ enum ApprovalContentPolicy {
     Disabled,
     /// The post must pass the content check under this workflow.
     Required(Workflow),
-    /// A stored override stands in for the content check.
-    OverrideRecorded,
+    /// A stored override stands in for the content check, on exactly the
+    /// revision it was recorded on; `None` when no strong `ETag` named that
+    /// revision, which refuses the post.
+    OverrideRecorded(Option<StrongEtag>),
 }
 
 /// The report writes an approval needs, once the backend pre-flight has
@@ -274,7 +278,7 @@ async fn prepare_approval_report(
     }
     Ok(match override_ {
         Some(o) => match o.record(session, rrid, live_verdict).await? {
-            OverrideOutcome::Recorded => {
+            OverrideOutcome::Recorded(revision) => {
                 if session.cancel_requested() {
                     return Err(CommandError::Cancelled(
                         "approve stopped after recording the override: the reason is \
@@ -282,7 +286,7 @@ async fn prepare_approval_report(
                             .to_owned(),
                     ));
                 }
-                ApprovalContentPolicy::OverrideRecorded
+                ApprovalContentPolicy::OverrideRecorded(revision)
             }
             OverrideOutcome::NothingOwed => ApprovalContentPolicy::Required(o.workflow),
         },
@@ -303,13 +307,20 @@ async fn publish_approval(
     groups: &[String],
     content_policy: ApprovalContentPolicy,
 ) -> Result<(Timestamp, Vec<String>), CommandError> {
-    let content_check = match content_policy {
-        ApprovalContentPolicy::Required(workflow) => Some(workflow),
-        ApprovalContentPolicy::Disabled | ApprovalContentPolicy::OverrideRecorded => None,
-    };
     Ok(match backend {
         Backend::Gitea(gitea, head) => {
-            require_gitea_verdict_checked(session, rrid, Decision::Approve, content_check).await?;
+            match content_policy {
+                ApprovalContentPolicy::Disabled => {
+                    require_gitea_verdict_checked(session, rrid, Decision::Approve, None).await
+                }
+                ApprovalContentPolicy::Required(workflow) => {
+                    let check = Some(workflow);
+                    require_gitea_verdict_checked(session, rrid, Decision::Approve, check).await
+                }
+                ApprovalContentPolicy::OverrideRecorded(revision) => {
+                    require_gitea_override_verdict(session, rrid, revision.as_ref()).await
+                }
+            }?;
             let approved = match head.as_deref() {
                 Some(head) => gitea.approve_if_head(user, head).await,
                 None => gitea.approve(user).await,
@@ -325,10 +336,16 @@ async fn publish_approval(
         }
         Backend::Obs(osc) => {
             tracing::info!("Approving request {}", rrid.review_id);
-            let change = osc
-                .approve(groups, content_check)
-                .await
-                .map_err(|e| obs_failure("approve", e))?;
+            let change = match content_policy {
+                ApprovalContentPolicy::Disabled => osc.approve(groups, None).await,
+                ApprovalContentPolicy::Required(workflow) => {
+                    osc.approve(groups, Some(workflow)).await
+                }
+                ApprovalContentPolicy::OverrideRecorded(revision) => {
+                    osc.approve_override(groups, revision.as_ref()).await
+                }
+            }
+            .map_err(|e| obs_failure("approve", e))?;
             let decided = decided_at::now();
             // The approval has happened: a failed read must not turn it into a failure.
             let mut lines: Vec<String> = slow_answer_note(change, "accept").into_iter().collect();
@@ -371,8 +388,9 @@ struct Override {
 /// What [`Override::record`] did.
 #[derive(Debug, PartialEq, Eq)]
 enum OverrideOutcome {
-    /// The line is stored on TeReGen: post without the content check.
-    Recorded,
+    /// The line is stored on TeReGen in the revision this strong `ETag`
+    /// names, if one does: post on it without the content check.
+    Recorded(Option<StrongEtag>),
     /// TeReGen's copy owes no error, so nothing was recorded: post as usual.
     NothingOwed,
 }
@@ -496,8 +514,9 @@ impl Override {
                 Some(etag) if !has_artifacts(session) => matches!(
                     v2.fetch_document(&rrid.to_string(), Some(&etag)).await,
                     Ok(DocumentFetch::NotModified)
-                ),
-                _ => false,
+                )
+                .then_some(etag),
+                _ => None,
             };
             if session.cancel_requested() {
                 return Err(CommandError::Cancelled(
@@ -507,11 +526,11 @@ impl Override {
                 ));
             }
             // Otherwise the conditional upload below decides whether it is still stored.
-            if unchanged {
+            if let Some(confirmed) = unchanged {
                 session.display.println(&format!(
                     "approve_check override already recorded: {stored}"
                 ));
-                return Ok(OverrideOutcome::Recorded);
+                return Ok(OverrideOutcome::Recorded(StrongEtag::parse(&confirmed)));
             }
         }
         let mut kept = None;
@@ -524,7 +543,11 @@ impl Override {
             Some(stored) => format!("approve_check override already recorded: {stored}"),
             None => format!("approve_check override recorded: {}", line.text()),
         });
-        Ok(OverrideOutcome::Recorded)
+        // The tag the upload adopted from TeReGen's answer, not the loaded one.
+        let written = session.metadata().base().document_etag.as_deref();
+        Ok(OverrideOutcome::Recorded(
+            written.and_then(StrongEtag::parse),
+        ))
     }
 
     /// The loaded document's `report_check` errors, as the gate judges them.
@@ -3627,43 +3650,106 @@ mod tests {
         }
 
         /// Preparation tells an approval with the check off from one a stored
-        /// override covers; an override that records nothing keeps the check.
+        /// override covers, and an override that records nothing keeps the
+        /// check. A recorded override carries the revision it was recorded
+        /// on: the tag its write left, not the loaded one; after a reviewer,
+        /// the second write's; the tag a `304` confirmed; and none when that
+        /// tag is missing or weak. Mutations caught: the loaded, the
+        /// reviewer's or no tag taken, or a weak one kept.
         #[tokio::test]
         #[serial_test::serial(osc_config_env)]
         async fn preparation_names_the_effective_content_policy() {
             use ApprovalContentPolicy::{Disabled, OverrideRecorded, Required};
             use mtui_types::Workflow::{Auto, Manual};
 
-            async fn prepare(session: &mut Session, reason: Option<&str>) -> ApprovalContentPolicy {
+            async fn prepare(
+                session: &mut Session,
+                reviewer: Option<&str>,
+                reason: Option<&str>,
+            ) -> ApprovalContentPolicy {
                 let rrid = require_update(session).unwrap();
+                let reviewer =
+                    reviewer.map(|r| prepare_reviewer(session, r, ReviewAction::Approve).unwrap());
                 let override_ = reason.map(|r| prepare_override(session, &rrid, r).unwrap());
-                prepare_approval_report(session, &rrid, None, override_, true)
+                prepare_approval_report(session, &rrid, reviewer, override_, true)
                     .await
                     .unwrap()
             }
+            let tag = StrongEtag::parse;
 
             let gitea = MockServer::start().await;
             let dir = tempfile::tempdir().unwrap();
-            for (check_on, workflow, reason, puts, want) in [
-                (false, Manual, None, 0, Disabled),
-                (true, Manual, None, 0, Required(Manual)),
-                (true, Auto, Some("the suite is flaky"), 0, Required(Auto)),
-                (true, Manual, Some("openQA covers it"), 1, OverrideRecorded),
+            let fresh = [Some("\"fresh\""), Some("\"fresh-2\"")];
+            let reason = Some("openQA covers it");
+            for (check_on, workflow, reviewer, reason, tags, puts, want) in [
+                (false, Manual, None, None, &fresh[..], 0, Disabled),
+                (true, Manual, None, None, &fresh, 0, Required(Manual)),
+                (
+                    true,
+                    Auto,
+                    None,
+                    Some("the suite is flaky"),
+                    &fresh,
+                    0,
+                    Required(Auto),
+                ),
+                (
+                    true,
+                    Manual,
+                    None,
+                    reason,
+                    &fresh,
+                    1,
+                    OverrideRecorded(tag("\"fresh\"")),
+                ),
+                (
+                    true,
+                    Manual,
+                    Some("alice"),
+                    reason,
+                    &fresh,
+                    2,
+                    OverrideRecorded(tag("\"fresh-2\"")),
+                ),
+                (
+                    true,
+                    Manual,
+                    None,
+                    reason,
+                    &[None],
+                    1,
+                    OverrideRecorded(None),
+                ),
+                (
+                    true,
+                    Manual,
+                    None,
+                    reason,
+                    &[Some("W/\"fresh\"")],
+                    1,
+                    OverrideRecorded(None),
+                ),
             ] {
-                let teregen = teregen_expecting(puts).await;
+                let teregen = MockServer::start().await;
+                mount_auth_success(&teregen).await;
+                let passed = decided_document_json(ID, "slfo", Some(Verdict::Passed), Some("ok"));
+                Storing::tagged(&passed, tags)
+                    .mount(&teregen, ID, puts)
+                    .await;
                 let (mut session, _buf, _tmp) = override_session(&gitea, &teregen);
                 session.config.report_approve_check = check_on;
                 session.metadata_mut().base_mut().workflow = workflow;
                 let _oscrc = NoOscrc::set_to(&write_oscrc(dir.path(), &teregen));
-                assert_eq!(prepare(&mut session, reason).await, want);
+                let got = prepare(&mut session, reviewer, reason).await;
+                assert_eq!(got, want, "{reviewer:?} {tags:?}");
                 teregen.verify().await;
             }
 
             let (teregen, mut session, _buf, _tmp) =
                 rerun_session(&gitea, ResponseTemplate::new(304), 0).await;
             let _oscrc = NoOscrc::set_to(&write_oscrc(dir.path(), &teregen));
-            let reused = prepare(&mut session, Some("openQA covers it")).await;
-            assert_eq!(reused, OverrideRecorded);
+            let reused = prepare(&mut session, None, reason).await;
+            assert_eq!(reused, OverrideRecorded(tag("\"stored\"")));
             teregen.verify().await;
         }
 
@@ -3931,9 +4017,10 @@ mod tests {
 
         /// `--reviewer` with `--override` uploads twice, each PUT pinned to
         /// the etag the one before it left: the loaded copy's, then the
-        /// reviewer upload's. Both records land, then the approval posts.
-        /// Mutations caught: an unconditional PUT (no `If-Match`), reusing
-        /// the loaded etag for the second PUT, or dropping either record.
+        /// reviewer upload's. Both records land, then the approval posts on
+        /// the revision the second left. Mutations caught: an unconditional
+        /// PUT (no `If-Match`), reusing the loaded etag for the second PUT,
+        /// dropping either record, or binding the approval to the first.
         #[tokio::test]
         #[serial_test::serial(osc_config_env)]
         async fn a_reviewer_and_an_override_are_both_recorded_on_pinned_etags() {
@@ -5321,6 +5408,8 @@ mod tests {
             /// How far a run went after the override was confirmed.
             #[derive(Debug, Clone, Copy)]
             enum End {
+                /// Refused before the gate's final read.
+                Unread,
                 /// Refused on the gate's final read.
                 Read,
                 /// Decided, the `decided_at` receipt sent onto this tag.
@@ -5351,6 +5440,9 @@ mod tests {
                 if matches!(forge, Forge::Obs) {
                     out.push("GET /request/1?withfullhistory=1".to_owned());
                 }
+                if matches!(end, End::Unread) {
+                    return out;
+                }
                 out.push(get.clone());
                 if let End::Decided(onto) = end {
                     let post: &[&str] = match forge {
@@ -5371,6 +5463,25 @@ mod tests {
                     out.push(format!("PUT {report} if-match={onto}"));
                 }
                 out
+            }
+
+            /// The approval was refused for `why`, naming its backend and no
+            /// tag of the run.
+            fn assert_refused(run: &Run, forge: Forge, scenario: Scenario, why: &str) {
+                let err = run.result.as_ref().unwrap_err().to_string();
+                let backend = match forge {
+                    Forge::Gitea => "gitea approve failed: ",
+                    Forge::Obs => "obs approve failed: ",
+                };
+                assert!(err.starts_with(backend), "{forge:?}: {err}");
+                assert!(err.contains(why), "{forge:?}: {err}");
+                for tag in [Some("\"a\""), scenario.put, scenario.after]
+                    .into_iter()
+                    .flatten()
+                    .filter(|tag| tag.len() > 2)
+                {
+                    assert!(!err.contains(tag), "{forge:?}: {tag} in {err}");
+                }
             }
 
             /// Mutations caught: a matching revision refused, or posted twice.
@@ -5420,6 +5531,92 @@ mod tests {
                 }
             }
 
+            const Y: [&str; 1] = ["contradiction /testing/regression/verdict"];
+
+            /// X resolved, and a different error introduced under `PASSED`.
+            fn change_findings(doc: &mut Value) {
+                let section = |verdict: &str| serde_json::json!({"verdict": verdict, "comment": "later edit", "checks": []});
+                doc["testing"]["install"] = section("PASSED");
+                doc["testing"]["regression"] = section("FAILED");
+            }
+
+            /// What refusing a revision the override was not recorded on says.
+            const CHANGED: &str = "changed after the override was recorded on it, so no \
+                                           approval was posted; reload the template and review the \
+                                           report before approving again";
+
+            /// A later revision, `PASSED` and holding `found`, is refused on
+            /// the final read, before any decision or receipt.
+            async fn assert_a_later_revision_is_refused(
+                forge: Forge,
+                scenario: Scenario,
+                found: &[&str],
+            ) {
+                let run = run(forge, scenario).await;
+
+                assert_confirmed(&run, scenario.reuse);
+                assert_eq!(run.read[1].0, scenario.after, "{forge:?}");
+                assert_eq!(run.read[1].1.verdict.0, Some(Verdict::Passed), "{forge:?}");
+                assert_eq!(errors(&run.read[1].1), found, "{forge:?}");
+                assert_eq!(
+                    run.decisions, 0,
+                    "{forge:?}: approved a revision the override never saw"
+                );
+                let trace = expected_trace(forge, scenario.reuse, End::Read);
+                assert_eq!(run.trace, trace, "{forge:?}");
+                let recorded = if scenario.reuse { "\"a\"" } else { "\"b\"" };
+                assert_eq!(run.recorded_etag.as_deref(), Some(recorded), "{forge:?}");
+                assert_refused(&run, forge, scenario, CHANGED);
+            }
+
+            /// Mutation caught: the recorded revision not compared.
+            #[tokio::test]
+            #[serial_test::serial(osc_config_env)]
+            async fn gitea_refuses_a_later_revision_with_other_findings() {
+                let later = Scenario {
+                    later: change_findings,
+                    after: Some("\"c\""),
+                    ..WRITTEN
+                };
+                assert_a_later_revision_is_refused(Forge::Gitea, later, &Y).await;
+            }
+
+            /// Mutation caught: the recorded revision not compared.
+            #[tokio::test]
+            #[serial_test::serial(osc_config_env)]
+            async fn obs_refuses_a_later_revision_with_other_findings() {
+                let later = Scenario {
+                    later: change_findings,
+                    after: Some("\"c\""),
+                    ..WRITTEN
+                };
+                assert_a_later_revision_is_refused(Forge::Obs, later, &Y).await;
+            }
+
+            /// Synthetic: only the tag changes. Mutation caught: the content
+            /// compared in place of the revision.
+            #[tokio::test]
+            #[serial_test::serial(osc_config_env)]
+            async fn gitea_refuses_a_later_revision_with_the_same_content() {
+                let later = Scenario {
+                    after: Some("\"c\""),
+                    ..WRITTEN
+                };
+                assert_a_later_revision_is_refused(Forge::Gitea, later, &X).await;
+            }
+
+            /// Synthetic: only the tag changes. Mutation caught: the content
+            /// compared in place of the revision.
+            #[tokio::test]
+            #[serial_test::serial(osc_config_env)]
+            async fn obs_refuses_a_later_revision_with_the_same_content() {
+                let later = Scenario {
+                    after: Some("\"c\""),
+                    ..WRITTEN
+                };
+                assert_a_later_revision_is_refused(Forge::Obs, later, &X).await;
+            }
+
             /// A stored override a `304` confirmed covers the copy it
             /// confirmed, with no write before the decision. Mutation caught:
             /// the reuse bound to no revision, or to another.
@@ -5435,6 +5632,68 @@ mod tests {
                     assert_eq!(run.decisions, 1, "{forge:?}");
                     let trace = expected_trace(forge, true, End::Decided("\"a\""));
                     assert_eq!(run.trace, trace, "{forge:?}");
+                }
+            }
+
+            /// Mutation caught: a `304` taken as covering whatever is read
+            /// next.
+            #[tokio::test]
+            #[serial_test::serial(osc_config_env)]
+            async fn a_reused_override_does_not_cover_a_later_revision() {
+                let later = Scenario {
+                    after: Some("\"c\""),
+                    ..REUSED
+                };
+                for forge in [Forge::Gitea, Forge::Obs] {
+                    assert_a_later_revision_is_refused(forge, later, &X).await;
+                }
+            }
+
+            /// What refusing a revision no strong `ETag` names says.
+            const UNVERIFIED: &str = "is the revision the override was recorded on, as TeReGen \
+                                              named one without a strong ETag, so no approval was \
+                                              posted; reload the template and review the report \
+                                              before approving again";
+
+            /// Only a strong `ETag` names an exact revision: a missing, weak,
+            /// blank, empty or unquoted one on either side is refused however
+            /// the two compare, and on the recorded side before the final
+            /// read. Mutations caught: two absent or equal unusable tags taken
+            /// for a match, `W/` stripped, an unquoted tag accepted.
+            #[tokio::test]
+            #[serial_test::serial(osc_config_env)]
+            async fn a_revision_no_strong_etag_names_is_refused() {
+                // (case, the PUT's tag, the stored tag)
+                for (case, put, after) in [
+                    ("neither tag", None, None),
+                    ("no recorded tag", None, Some("\"b\"")),
+                    ("weak tags", Some("W/\"b\""), Some("W/\"b\"")),
+                    ("blank tags", Some(""), Some("")),
+                    ("empty tags", Some("\"\""), Some("\"\"")),
+                    ("unquoted tags", Some("b"), Some("b")),
+                    ("no final tag", Some("\"b\""), None),
+                    ("weak final tag", Some("\"b\""), Some("W/\"b\"")),
+                ] {
+                    let scenario = Scenario {
+                        put,
+                        after,
+                        ..WRITTEN
+                    };
+                    let end = if put == Some("\"b\"") {
+                        End::Read
+                    } else {
+                        End::Unread
+                    };
+                    for forge in [Forge::Gitea, Forge::Obs] {
+                        let run = run(forge, scenario).await;
+
+                        assert_confirmed(&run, false);
+                        assert_eq!(run.decisions, 0, "{case} {forge:?}");
+                        let trace = expected_trace(forge, false, end);
+                        assert_eq!(run.trace, trace, "{case} {forge:?}");
+                        assert_eq!(run.recorded_etag.as_deref(), put, "{case} {forge:?}");
+                        assert_refused(&run, forge, scenario, UNVERIFIED);
+                    }
                 }
             }
         }
