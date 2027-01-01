@@ -153,7 +153,11 @@ templates, and hosts), so concurrent sessions never see each other's state. A
 handle session belongs to whoever holds its handle, not to a connection (see
 [Session handles](#session-handles)). Clients load their own state at runtime via the `load_template` and
 `add_host` tools — `mtui-mcp` takes no boot-time update/host flags (see
-[Invocation](invocation.md)).
+[Invocation](invocation.md)). `load_template` connects reference hosts only for
+an automatic-workflow load (`auto`, not `kernel`) that gets no openQA install
+results, and draws them from the report's test platforms, never from the hosts
+its installation checks name; `add_host` with `target` asks for a specific one.
+See [pool selection](concepts.md#reference-host-pool-selection).
 
 The HTTP registry refuses to create more than `[mcp] session_cap` concurrent
 sessions and reaps a session after `[mcp] session_idle_timeout` seconds of

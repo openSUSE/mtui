@@ -425,6 +425,13 @@ disabled ones — and drops the row of a host no longer connected (the answer
 names it), so to keep a temporarily-added host out of the report,
 `remove_host -t <host>` before exporting.
 
+The rows are a record of testing: they do not decide which hosts a later load or
+`add_host` picks (see [pool selection](concepts.md#reference-host-pool-selection)),
+and loading a report leaves them as they are. A later session may therefore draw
+other hosts than the recorded ones. Its `export` without `-t` then drops the rows
+of the recorded hosts it did not connect, while `export -t` keeps them, so rows
+can accumulate across sessions without adding hosts to the next one.
+
 ## Why doesn't `put *.rpm` upload anything?
 
 Inside the REPL nothing expands the `*`, so `put` looks for a file literally
