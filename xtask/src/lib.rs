@@ -180,10 +180,14 @@ pub fn render_invocation_reference() -> String {
 
     render_binary_invocation(&mut out, "mtui", &mut mtui_core::Args::command());
     out.push_str(
-        "Loading an update at start with `-a`/`-k` connects its reference hosts and, \
-         under the automatic workflow, downloads openQA install logs — the same as \
-         running `load_template` in the REPL. `-s`/`--sut` overrides the hosts drawn \
-         from the template.\n\n",
+        "Loading an update at start with `-a`/`-k` is like running `load_template` \
+         in the REPL: under the automatic workflow it reads the openQA job results \
+         from the QEM Dashboard (`export` downloads the install logs later), and \
+         `-a` connects reference hosts drawn from the report's test platforms \
+         only when the load gets no openQA install results (see \
+         [pool selection](concepts.md#reference-host-pool-selection)). `-s`/`--sut` \
+         replaces that draw: the load connects nothing, and the named hosts are then \
+         added with `add_host -t`, under its usual rules.\n\n",
     );
     render_binary_invocation(&mut out, "mtui-mcp", &mut mtui_mcp::McpArgs::command());
     out.push_str(
