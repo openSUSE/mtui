@@ -1774,10 +1774,10 @@ impl Session {
     /// Connects the active report's reference hosts (the deferred half of
     /// [`load_update`](Self::load_update)).
     ///
-    /// Resolves the wanted hosts (the template's `reference host:` names plus one
-    /// host per matching testplatform slot), then connects a [`Target`] for each,
-    /// stamping the report's RRID as the pool-claim owner. Returns whether the
-    /// cancel token left a host out.
+    /// Draws one host per matching testplatform slot, then connects a [`Target`]
+    /// for each, stamping the report's RRID as the pool-claim owner. Previous
+    /// installation checks select no host. Returns whether the cancel token left
+    /// a host out.
     async fn autoconnect_active(&mut self, rrid: &str) -> bool {
         let scope = ClaimScope::new(self);
         scope.session.autoconnect_in_scope(rrid).await
@@ -1789,22 +1789,19 @@ impl Session {
         // would make this future non-`Send`.
         let config = self.config.clone();
         let shuffle = self.shuffle;
-        let (mut ref_hosts, already, testplatforms, arbiter, owner) = {
+        let (already, testplatforms, arbiter, owner) = {
             let base = self.metadata().base();
             (
-                base.hostnames.iter().cloned().collect::<Vec<_>>(),
                 base.targets.names(),
                 base.testplatforms.clone(),
                 base.arbiter,
                 base.owner.clone(),
             )
         };
-        ref_hosts.sort();
-        ref_hosts.dedup();
 
         // Testplatform hosts go through pool selection (one host per slot).
         let (wanted, undrawn) = self
-            .resolve_and_record_pool(&config, ref_hosts, testplatforms, arbiter, owner, shuffle)
+            .resolve_and_record_pool(&config, testplatforms, arbiter, owner, shuffle)
             .await;
         let wanted: Vec<String> = wanted
             .into_iter()
@@ -1887,15 +1884,12 @@ impl Session {
         let kept = self.metadata().base().unattached.clone();
         // Whether a host takes the remote pool lock or the normal autolock.
         let pool_claims = self.metadata().base().pool_claims.clone();
-        // A host the template names is never a pool draw.
-        let named = self.metadata().base().hostnames.clone();
         let store_ref = store.as_ref();
         let package_meta = &package_meta;
         let timeout_prompt = &timeout_prompt;
         let lock_comment = &lock_comment;
         let config_ref = &config;
         let pool_claims_ref = &pool_claims;
-        let named_ref = &named;
         let holders_ref = &holders;
         let injected_ref = &injected;
         let (cancel, kept) = (&cancel, &kept);
@@ -1909,9 +1903,7 @@ impl Session {
                 package_meta,
                 store_ref,
                 pool_claims_ref.contains(host),
-                pool_claims_ref.contains(host)
-                    && pool_primaries.contains(host)
-                    && !named_ref.contains(host),
+                pool_claims_ref.contains(host) && pool_primaries.contains(host),
                 require_command_set,
                 holders_ref,
                 cancel,
@@ -2314,7 +2306,7 @@ impl Session {
         Vec<Unserved>,
         Vec<(String, HostFailure)>,
     ) {
-        let (arbiter, owner, slot_candidates, slot_of, lock_comment, package_meta, named) = {
+        let (arbiter, owner, slot_candidates, slot_of, lock_comment, package_meta) = {
             let base = self.metadata().base();
             (
                 base.arbiter,
@@ -2323,7 +2315,6 @@ impl Session {
                 base.pool_slots.clone(),
                 base.lock_comment.clone(),
                 PackageMeta::of(base),
-                base.hostnames.clone(),
             )
         };
         let (Some(arbiter), Some(owner)) = (arbiter, owner) else {
@@ -2481,7 +2472,7 @@ impl Session {
                 &package_meta,
                 store.as_ref(),
                 true, // backup hosts are always pool claims
-                !named.contains(&chosen),
+                true, // and pool draws
                 require_command_set,
                 &holders,
                 &cancel,
@@ -2690,9 +2681,8 @@ impl Session {
                 base.owner.clone(),
             )
         };
-        // `ref_hosts` is empty: this path draws purely from the testplatforms.
         let (mut wanted, mut unserved) = self
-            .resolve_and_record_pool(&config, Vec::new(), testplatforms, arbiter, owner, shuffle)
+            .resolve_and_record_pool(&config, testplatforms, arbiter, owner, shuffle)
             .await;
         wanted.retain(|h| !already.contains(h));
         wanted.sort();
@@ -3048,29 +3038,28 @@ impl Session {
         (chosen, slot_candidates, unserved)
     }
 
-    /// Combines `ref_hosts` with pool-selected testplatform hosts, records the
-    /// pool claims and slot candidates on the active report, and returns the
-    /// deduplicated hosts to connect plus what pool selection left unserved.
+    /// Pool-selects the testplatform hosts, records the pool claims and slot
+    /// candidates on the active report, and returns the hosts to connect plus
+    /// what pool selection left unserved.
     ///
     /// Shared by [`autoconnect_active`](Self::autoconnect_active) and
     /// [`add_testplatform_hosts`](Self::add_testplatform_hosts); each testplatform
-    /// contributes one host per slot (via [`pool_select`](Self::pool_select)).
+    /// contributes one host per slot (via [`pool_select`](Self::pool_select)),
+    /// each host at most once.
     /// [`TemplateRegistry::add`](crate::template_registry::TemplateRegistry::add)
     /// always wires the arbiter/owner, so an unwired call resolves no testplatform
     /// hosts and warns rather than connecting every `search()` match.
     async fn resolve_and_record_pool(
         &mut self,
         config: &Config,
-        ref_hosts: Vec<String>,
         testplatforms: Vec<String>,
         arbiter: Option<&'static HostArbiter>,
         owner: Option<Owner>,
         shuffle: ShuffleFn,
     ) -> (Vec<String>, Vec<Unserved>) {
-        let mut wanted = ref_hosts;
         let mut unserved = Vec::new();
 
-        let tp_hosts = match (arbiter, owner) {
+        let wanted = match (arbiter, owner) {
             (Some(arbiter), Some(owner)) if !testplatforms.is_empty() => {
                 let (wait, poll) = lock_wait_secs(config);
                 let mut served = self.metadata().base().pool_slots.clone();
@@ -3093,7 +3082,7 @@ impl Session {
                 let drawn = tokio::select! {
                     biased;
                     () = self.cancel.cancelled() => {
-                        return (wanted, vec![Unserved::Cancelled { slot: None }]);
+                        return (Vec::new(), vec![Unserved::Cancelled { slot: None }]);
                     }
                     drawn = draw => drawn,
                 };
@@ -3118,12 +3107,6 @@ impl Session {
                 Vec::new()
             }
         };
-
-        for host in tp_hosts {
-            if !wanted.contains(&host) {
-                wanted.push(host);
-            }
-        }
         (wanted, unserved)
     }
 
@@ -3203,9 +3186,9 @@ mod tests {
     /// Resolves the inventory on demand and searches it per testplatform; a
     /// resolver failure degrades to an empty result.
     ///
-    /// Production dispatch always has the arbiter/owner wired (see
-    /// [`Session::resolve_and_record_pool`]), so this survives only as the
-    /// offline baseline [`autoconnect_hosts_of`] tests pool selection against.
+    /// Production dispatch always draws through the arbiter (see
+    /// [`Session::resolve_and_record_pool`]); this only lists a testplatform's
+    /// candidates for a test to set up.
     async fn resolve_testplatform_hosts(config: &Config, testplatforms: &[String]) -> Vec<String> {
         if testplatforms.is_empty() {
             return Vec::new();
@@ -3954,87 +3937,6 @@ mod tests {
             session.activate(rrid).is_active(),
             "seeded template must activate"
         );
-    }
-
-    /// The pre-pool autoconnect host set: reference hosts merged with the
-    /// `search()`-resolved testplatform hosts, minus the already-connected ones.
-    /// A comparison baseline for [`Session::resolve_and_record_pool`]'s
-    /// pool selection, never a path production dispatch takes.
-    async fn autoconnect_hosts_of(s: &Session) -> Vec<String> {
-        let config = s.config.clone();
-        let (ref_hosts, already, testplatforms) = {
-            let base = s.metadata().base();
-            (
-                base.hostnames.iter().cloned().collect::<Vec<_>>(),
-                base.targets.names(),
-                base.testplatforms.clone(),
-            )
-        };
-        let mut wanted = ref_hosts;
-        wanted.sort();
-        wanted.dedup();
-        for host in resolve_testplatform_hosts(&config, &testplatforms).await {
-            if !wanted.contains(&host) {
-                wanted.push(host);
-            }
-        }
-        wanted.retain(|h| !already.contains(h));
-        wanted
-    }
-
-    /// Reference hosts combined with the hosts resolved from the testplatforms
-    /// (offline `path` resolver), sorted and deduplicated.
-    #[tokio::test]
-    async fn autoconnect_hosts_merges_reference_and_testplatform_hosts() {
-        let (_refhosts_dir, refhosts_config) = config_with_path_refhosts();
-        let mut s = Session::new(refhosts_config, false);
-        // The fixture's minor is the numeric `5`, so the query needs `minor=5`.
-        seed_active_report(
-            &mut s,
-            "SUSE:Maintenance:1:1",
-            &["ref-a.example.com"],
-            &["base=sles(major=15,minor=5);arch=[x86_64]"],
-        );
-
-        let hosts = autoconnect_hosts_of(&s).await;
-
-        assert!(hosts.contains(&"ref-a.example.com".to_owned()));
-        assert!(
-            hosts.iter().any(|h| h.contains("x86")),
-            "expected a resolved x86 refhost, got: {hosts:?}"
-        );
-        let mut sorted = hosts.clone();
-        sorted.sort();
-        sorted.dedup();
-        assert_eq!(sorted.len(), hosts.len(), "hosts must be deduplicated");
-    }
-
-    /// With no testplatforms the result is exactly the reference-host set.
-    #[tokio::test]
-    async fn autoconnect_hosts_reference_only_when_no_testplatforms() {
-        let (_refhosts_dir, refhosts_config) = config_with_path_refhosts();
-        let mut s = Session::new(refhosts_config, false);
-        seed_active_report(&mut s, "SUSE:Maintenance:1:1", &["only.example.com"], &[]);
-
-        let hosts = autoconnect_hosts_of(&s).await;
-        assert_eq!(hosts, vec!["only.example.com".to_owned()]);
-    }
-
-    /// A testplatform matching nothing in the inventory contributes no hosts;
-    /// the reference hosts still stand.
-    #[tokio::test]
-    async fn autoconnect_hosts_unmatched_testplatform_yields_reference_only() {
-        let (_refhosts_dir, refhosts_config) = config_with_path_refhosts();
-        let mut s = Session::new(refhosts_config, false);
-        seed_active_report(
-            &mut s,
-            "SUSE:Maintenance:1:1",
-            &["ref-only.example.com"],
-            &["base=sles(major=99,minor=sp9);arch=[nonesuch]"],
-        );
-
-        let hosts = autoconnect_hosts_of(&s).await;
-        assert_eq!(hosts, vec!["ref-only.example.com".to_owned()]);
     }
 
     /// A kernel update loads the report and activates it without
@@ -5863,23 +5765,16 @@ mod tests {
     async fn resolve_and_record_pool_unwired_resolves_no_testplatform_hosts() {
         let (_refhosts_dir, config) = config_with_path_refhosts();
         let mut s = Session::new(config.clone(), false);
-        let ref_hosts = vec!["explicit-host".to_owned()];
         // Matches fixture hosts a wired arbiter/owner would otherwise resolve.
         let testplatforms = vec!["base=sles(major=15,minor=5);arch=[x86_64]".to_owned()];
 
         let (wanted, _) = s
-            .resolve_and_record_pool(
-                &config,
-                ref_hosts.clone(),
-                testplatforms,
-                None,
-                None,
-                no_shuffle,
-            )
+            .resolve_and_record_pool(&config, testplatforms, None, None, no_shuffle)
             .await;
 
         assert_eq!(
-            wanted, ref_hosts,
+            wanted,
+            Vec::<String>::new(),
             "unwired arbiter/owner must not resolve any testplatform host"
         );
     }
@@ -5916,7 +5811,6 @@ mod tests {
             let (_, unserved) = s
                 .resolve_and_record_pool(
                     &config,
-                    Vec::new(),
                     tps.map(str::to_owned).to_vec(),
                     Some(arbiter),
                     Some(owner.clone()),
@@ -5942,7 +5836,6 @@ mod tests {
         let (wanted, unserved) = s
             .resolve_and_record_pool(
                 &config,
-                Vec::new(),
                 vec!["base=sles(major=15,minor=5);arch=[x86_64]".to_owned()],
                 Some(test_arbiter()),
                 Some(owner),
@@ -7997,6 +7890,8 @@ mod tests {
         assert_eq!(missing, None);
     }
 
+    // --- previous installation checks select no host -----------------------
+
     /// A refhosts.yml of `hosts` as SLES 15 SP`sp` x86_64: the rows
     /// `product_host(host, "SLES", "15", sp, _)` matches, so an attach shows
     /// no drift.
@@ -8016,69 +7911,368 @@ mod tests {
         format!("base=sles(major=15,minor=SP{sp});arch=[x86_64]")
     }
 
-    /// A host the template names stays named when its testplatform draw also
-    /// selects it: it attaches under a foreign operation lock and serves that
-    /// slot itself, so no sibling is drawn for it.
+    /// Three interchangeable hosts of one slot, drawn in this order.
+    const TRIO: [&str; 3] = ["h1.invalid", "h2.invalid", "h3.invalid"];
+
+    /// How a [`Trio`] attaches its hosts.
+    #[derive(Clone, Copy, Debug)]
+    enum Via {
+        /// `load_template`'s autoconnect.
+        Load,
+        /// `add_host` without `-t`.
+        AddHost,
+    }
+
+    /// A session over [`TRIO`], every host reachable with a command set, whose
+    /// report records previous installation checks on some of them and asks
+    /// for some testplatforms; with its own arbiter, no PI lock, no lock wait,
+    /// and `locked` under another owner's live operation lock.
+    struct Trio {
+        _refhosts_dir: tempfile::TempDir,
+        s: Session,
+        buf: crate::commands::testkit::Buffer,
+        conns: [(&'static str, MockConnection); 3],
+        locked: Vec<String>,
+        lock: Vec<u8>,
+    }
+
+    /// What an attach did to each [`TRIO`] host, as sorted host lists.
+    #[derive(Debug, PartialEq)]
+    struct TrioEffects {
+        attached: Vec<String>,
+        /// Hosts whose connection saw a command, an SFTP operation or a dial.
+        contacted: Vec<String>,
+        /// The report's pool claims.
+        claimed: Vec<String>,
+        /// Hosts the report holds in its arbiter.
+        held: Vec<String>,
+        /// Hosts carrying a remote pool claim.
+        pool_locked: Vec<String>,
+        /// `host: reason` of each `skipped` line, cut before any `since`.
+        skipped: Vec<String>,
+    }
+
+    impl TrioEffects {
+        /// `attached` drawn, claimed and held, after contacting `contacted` and
+        /// skipping `skipped`.
+        fn drawn(attached: &[&str], contacted: &[&str], skipped: &[&str]) -> Self {
+            let list = |hosts: &[&str]| hosts.iter().map(|h| (*h).to_owned()).collect::<Vec<_>>();
+            Self {
+                attached: list(attached),
+                contacted: list(contacted),
+                claimed: list(attached),
+                held: list(attached),
+                pool_locked: list(attached),
+                skipped: list(skipped),
+            }
+        }
+    }
+
+    impl Trio {
+        fn new(history: &[&str], platforms: &[&str], locked: &[&str]) -> Self {
+            let (dir, mut config) = config_with_refhosts_yml(&sles15_refhosts_yml(&TRIO, 5));
+            config.connect_timeout = 1;
+            config.lock_wait = 0;
+            config.lock_wait_poll = 0;
+            let (mut s, buf) = locking_session(config, history, platforms);
+            s.metadata_mut().base_mut().lock_comment.clear();
+            s.shuffle = no_shuffle;
+            s.hold_assumed = true;
+            let lock = op_lock_line("otheruser", 99, 60);
+            let conns = TRIO.map(|h| {
+                let conn = crate::commands::testkit::product_host(h, "SLES", "15", "5", false);
+                let conn = if locked.contains(&h) {
+                    conn.with_file(mtui_hosts::TARGET_LOCK_PATH, lock.clone())
+                } else {
+                    conn
+                };
+                s.inject_mock_connection(h, conn.clone());
+                (h, conn)
+            });
+            Self {
+                _refhosts_dir: dir,
+                s,
+                buf,
+                conns,
+                locked: locked.iter().map(|h| (*h).to_owned()).collect(),
+                lock,
+            }
+        }
+
+        async fn attach(&mut self, via: Via) {
+            match via {
+                Via::Load => {
+                    let cancelled = self.s.autoconnect_active("SUSE:Maintenance:1:1").await;
+                    assert!(!cancelled, "nothing cancelled the load");
+                }
+                Via::AddHost => {
+                    let add = crate::commands::AddHost;
+                    let args = crate::commands::testkit::matches(&add, &[]);
+                    crate::command::Command::call(&add, &mut self.s, &args)
+                        .await
+                        .expect("add_host");
+                }
+            }
+        }
+
+        fn effects(&self) -> TrioEffects {
+            let base = self.s.metadata().base();
+            let arbiter = base.arbiter.expect("arbiter wired");
+            let owner = base.owner.clone().expect("owner wired");
+            let hosts = |pick: &dyn Fn(&str, &MockConnection) -> bool| -> Vec<String> {
+                self.conns
+                    .iter()
+                    .filter(|(h, c)| pick(h, c))
+                    .map(|(h, _)| (*h).to_owned())
+                    .collect()
+            };
+            let mut attached = self.s.targets().names();
+            attached.sort();
+            let mut claimed: Vec<String> = base.pool_claims.iter().cloned().collect();
+            claimed.sort();
+            TrioEffects {
+                attached,
+                contacted: hosts(&|_, c| !c.events().is_empty() || c.reconnect_count() > 0),
+                claimed,
+                held: hosts(&|h, _| arbiter.owner_of(h).as_ref() == Some(&owner)),
+                pool_locked: hosts(&|_, c| c.file_contents(mtui_hosts::POOL_LOCK_PATH).is_some()),
+                skipped: self
+                    .buf
+                    .contents()
+                    .lines()
+                    .filter_map(|l| l.strip_prefix("skipped "))
+                    .map(|l| l.split(" since ").next().unwrap_or(l).to_owned())
+                    .collect(),
+            }
+        }
+
+        /// Every `locked` host still carries the other owner's lock, byte for byte.
+        fn assert_foreign_locks_intact(&self) {
+            for (h, c) in &self.conns {
+                if self.locked.iter().any(|l| l == h) {
+                    assert_eq!(
+                        c.file_contents(mtui_hosts::TARGET_LOCK_PATH),
+                        Some(self.lock.clone()),
+                        "{h}"
+                    );
+                }
+            }
+        }
+
+        /// Tears the report down as `unload` does: nothing of its own is left
+        /// claimed, and every foreign lock stays as it was.
+        async fn tear_down(mut self) {
+            let report = self.s.metadata_mut();
+            report.release_pool_claims(Duration::from_secs(5)).await;
+            report.base_mut().targets.close(None).await;
+            let left = self.effects();
+            assert!(
+                left.claimed.is_empty() && left.held.is_empty() && left.pool_locked.is_empty(),
+                "{left:?}"
+            );
+            self.assert_foreign_locks_intact();
+        }
+    }
+
+    /// Attaches a [`Trio`] via `via` with no previous installation check, then
+    /// an otherwise identical one recording checks on `history`, and returns
+    /// both effects. Each keeps its checks loaded and tears down clean.
+    async fn trio_pair(
+        history: &[&str],
+        platforms: &[&str],
+        locked: &[&str],
+        via: Via,
+        setup: fn(&mut Trio),
+    ) -> (TrioEffects, TrioEffects) {
+        let mut runs = Vec::new();
+        for recorded in [&[][..], history] {
+            let mut trio = Trio::new(recorded, platforms, locked);
+            setup(&mut trio);
+            trio.attach(via).await;
+            let effects = trio.effects();
+            let checks: std::collections::HashSet<String> =
+                recorded.iter().map(|h| (*h).to_owned()).collect();
+            assert_eq!(trio.s.metadata().base().hostnames, checks, "checks lost");
+            trio.assert_foreign_locks_intact();
+            trio.tear_down().await;
+            runs.push(effects);
+        }
+        let checked = runs.pop().expect("checked run");
+        (runs.pop().expect("control run"), checked)
+    }
+
+    /// A previous installation check on a host the draw did not pick adds no
+    /// host: only the drawn primary is dialled, claimed and attached.
     #[tokio::test]
-    async fn template_named_host_also_drawn_attaches_under_a_foreign_lock() {
+    async fn a_checked_host_beside_the_draw_is_not_attached() {
+        let tp = sles15_tp(5);
+
+        let (control, checked) = trio_pair(&[TRIO[1]], &[&tp], &[], Via::Load, |_| {}).await;
+
+        assert_eq!(control, TrioEffects::drawn(&[TRIO[0]], &[TRIO[0]], &[]));
+        assert_eq!(checked, control);
+    }
+
+    /// A drawn primary under another owner's operation lock yields its slot to
+    /// a sibling though a previous installation check names it.
+    #[tokio::test]
+    async fn a_checked_primary_under_a_foreign_operation_lock_yields_its_slot() {
+        let tp = sles15_tp(5);
+
+        let (control, checked) = trio_pair(&[TRIO[0]], &[&tp], &[TRIO[0]], Via::Load, |_| {}).await;
+
+        let skipped = format!("{}: operation lock held by otheruser", TRIO[0]);
+        assert_eq!(
+            control,
+            TrioEffects::drawn(&[TRIO[1]], &TRIO[..2], &[&skipped])
+        );
+        assert_eq!(checked, control);
+    }
+
+    /// A backup sibling under another owner's operation lock is skipped for the
+    /// next one though a previous installation check names it, by the load and
+    /// by a bare `add_host` alike.
+    #[tokio::test]
+    async fn a_checked_backup_under_a_foreign_operation_lock_is_skipped() {
+        let tp = sles15_tp(5);
+        let skipped: Vec<String> = TRIO[..2]
+            .iter()
+            .map(|h| format!("{h}: operation lock held by otheruser"))
+            .collect();
+        let skipped: Vec<&str> = skipped.iter().map(String::as_str).collect();
+
+        for via in [Via::Load, Via::AddHost] {
+            let (control, checked) = trio_pair(&[TRIO[1]], &[&tp], &TRIO[..2], via, |_| {}).await;
+
+            assert_eq!(
+                control,
+                TrioEffects::drawn(&[TRIO[2]], &TRIO, &skipped),
+                "{via:?}"
+            );
+            assert_eq!(checked, control, "{via:?}");
+        }
+    }
+
+    /// With no testplatform to draw from, none the inventory serves, or no
+    /// inventory, previous installation checks dial no host.
+    #[tokio::test]
+    async fn checked_hosts_without_a_drawable_testplatform_are_not_dialled() {
+        let tp = sles15_tp(5);
+        let mut live = Trio::new(&[], &[&tp], &[]);
+        live.attach(Via::Load).await;
+        assert_eq!(
+            live.effects(),
+            TrioEffects::drawn(&[TRIO[0]], &[TRIO[0]], &[]),
+            "the fixture draws, or the cases below prove nothing"
+        );
+        live.tear_down().await;
+
+        let unmatched = "base=sles(major=99,minor=SP9);arch=[x86_64]";
+        let keep: fn(&mut Trio) = |_| {};
+        let no_inventory: fn(&mut Trio) =
+            |t| t.s.config.refhosts_path = "/nonexistent/refhosts.yml".into();
+        for (platforms, setup) in [
+            (&[][..], keep),
+            (&[unmatched][..], keep),
+            (&[tp.as_str()][..], no_inventory),
+        ] {
+            let (control, checked) = trio_pair(&TRIO[..2], platforms, &[], Via::Load, setup).await;
+
+            assert_eq!(control, TrioEffects::drawn(&[], &[], &[]), "{platforms:?}");
+            assert_eq!(checked, control, "{platforms:?}");
+        }
+    }
+
+    /// A bare `add_host` treats its drawn primary as a pool draw though a
+    /// previous installation check names it: under another owner's operation
+    /// lock it yields its slot to a sibling.
+    #[tokio::test]
+    async fn add_host_skips_a_checked_primary_under_a_foreign_operation_lock() {
+        let tp = sles15_tp(5);
+
+        let (control, checked) =
+            trio_pair(&[TRIO[0]], &[&tp], &[TRIO[0]], Via::AddHost, |_| {}).await;
+
+        let skipped = format!("{}: operation lock held by otheruser", TRIO[0]);
+        assert_eq!(
+            control,
+            TrioEffects::drawn(&[TRIO[1]], &TRIO[..2], &[&skipped])
+        );
+        assert_eq!(checked, control);
+    }
+
+    /// Through a real load, the document's installation checks connect no host:
+    /// its test platform draws the primary alone, with none nothing is dialled,
+    /// and the checks stay loaded either way.
+    #[tokio::test]
+    #[serial_test::serial(global_arbiter)]
+    async fn a_load_connects_no_host_its_installation_checks_name() {
         use crate::commands::testkit::product_host;
 
-        let (_refhosts_dir, config) = config_with_path_refhosts();
-        let tp = "base=sles(major=15,minor=5);arch=[x86_64]";
-        let store = Session::build_refhosts_store(&config, None)
-            .await
-            .expect("fixture inventory");
-        let (_, slots, _) = Session::pool_select(
-            &store,
-            &[tp.to_owned()],
-            test_arbiter(),
-            &("probe".to_owned(), "SUSE:Maintenance:9:9".to_owned()),
-            &mut Default::default(),
-            0,
-            0,
-            no_shuffle,
-        )
-        .await;
-        let candidates: Vec<String> = slots.values().next().expect("a slot").clone();
-        assert!(
-            candidates.len() >= 2,
-            "a slot needs a sibling: {candidates:?}"
-        );
-        let named = candidates[0].clone();
-        let lock = op_lock_line("otheruser", 99, 60);
-        let (mut s, buf) = locking_session(config, &[named.as_str()], &[tp]);
-        s.shuffle = no_shuffle;
-        let mut named_conn = None;
-        for h in slots.values().flatten() {
-            let conn = product_host(h, "SLES", "15", "5", false);
-            let conn = if *h == named {
-                let c = conn.with_file(mtui_hosts::TARGET_LOCK_PATH, lock.clone());
-                named_conn = Some(c.clone());
-                c
-            } else {
-                conn
-            };
-            s.inject_mock_connection(h, conn);
-        }
-        let named_conn = named_conn.expect("the named host is a candidate");
+        let rrid = "SUSE:Maintenance:8:1";
+        let (primary, sibling) = ("host-default-x86", "host-nbg-x86");
+        for platform in [true, false] {
+            for checked in [false, true] {
+                let case = format!("platform {platform}, checked {checked}");
+                let edit = |doc: &mut serde_json::Value| {
+                    if platform {
+                        doc["install"]["test_platforms"] = serde_json::json!([{
+                            "base": {"class": "sles", "major": "15", "minor": "5"},
+                            "archs": ["x86_64"],
+                        }]);
+                    }
+                    if checked {
+                        doc["testing"]["install"] = serde_json::json!({
+                            "verdict": null, "comment": null,
+                            "checks": [{
+                                "target": {"product": "n", "version": "v", "arch": "x86_64"},
+                                "refhost": sibling, "verdict": null,
+                                "before": {"a": "1-1.x86_64"}, "after": {"a": "1-1.x86_64"},
+                            }],
+                        });
+                    }
+                };
+                let conns = [primary, sibling]
+                    .map(|h| (h.to_owned(), product_host(h, "SLES", "15", "5", false)));
+                let (mut s, _dirs, _servers) = autoconnecting_load_with(rrid, edit, &conns).await;
 
-        s.autoconnect_active("SUSE:Maintenance:1:1").await;
+                let got = s
+                    .load_update_reported(
+                        &UpdateID::parse(rrid).unwrap(),
+                        true,
+                        UpdateKind::Auto,
+                        false,
+                    )
+                    .await;
 
-        let names = s.targets().names();
-        assert!(names.contains(&named), "{names:?}");
-        for sibling in &candidates[1..] {
-            assert!(!names.contains(sibling), "{sibling} drawn: {names:?}");
+                assert_eq!(got.map(|(r, _)| r), Ok(rrid.to_owned()), "{case}");
+                let checks: std::collections::HashSet<String> = if checked {
+                    [sibling.to_owned()].into()
+                } else {
+                    Default::default()
+                };
+                assert_eq!(s.metadata().base().hostnames, checks, "{case}");
+                let drawn: Vec<String> = if platform {
+                    vec![primary.to_owned()]
+                } else {
+                    Vec::new()
+                };
+                assert_eq!(s.targets().names(), drawn, "{case}");
+                let claims: Vec<String> = s.metadata().base().pool_claims.iter().cloned().collect();
+                assert_eq!(claims, drawn, "{case}");
+                let contacted: Vec<String> = conns
+                    .iter()
+                    .filter(|(_, c)| !c.events().is_empty())
+                    .map(|(h, _)| h.clone())
+                    .collect();
+                assert_eq!(contacted, drawn, "{case}");
+
+                let report = s.metadata_mut();
+                report.release_pool_claims(Duration::from_secs(5)).await;
+                report.base_mut().targets.close(None).await;
+                assert_eq!(mtui_hosts::get_arbiter().owner_of(primary), None, "{case}");
+            }
         }
-        assert!(
-            s.metadata().base().pool_claims.contains(&named),
-            "the draw selected the named host, or this test proves nothing"
-        );
-        assert_eq!(
-            named_conn.file_contents(mtui_hosts::TARGET_LOCK_PATH),
-            Some(lock)
-        );
-        let out = buf.contents();
-        assert!(!out.contains("skipped"), "{out:?}");
     }
 
     /// `add_host` records the slot each host was drawn for on the report.
@@ -8116,41 +8310,6 @@ mod tests {
             s.metadata().base().pool_slots,
             std::collections::HashMap::from([(candidates[0].clone(), slot)])
         );
-    }
-
-    /// A template's named host offered as a backup sibling (bare `add_host`
-    /// after it dropped out) attaches under a foreign operation lock too.
-    #[tokio::test]
-    async fn template_named_backup_sibling_attaches_under_a_foreign_lock() {
-        use crate::commands::testkit::product_host;
-
-        let (_refhosts_dir, mut s, arbiter, owner, rrid) = pool_session(1, 0);
-        let (ro, named) = ("ro-named-backup-primary.invalid", "named-backup.invalid");
-        let lock = op_lock_line("otheruser", 99, 60);
-        s.inject_mock_connection(ro, product_host(ro, "SLES", "15", "6", true));
-        s.inject_mock_connection(named, locked_host(named, lock));
-        s.metadata_mut()
-            .base_mut()
-            .hostnames
-            .insert(named.to_owned());
-        wire_pool(
-            &mut s,
-            arbiter,
-            &owner,
-            &[("slot", &[ro.to_owned(), named.to_owned()])],
-            &[ro],
-        );
-
-        let (unserved, _failures) = s
-            .connect_and_add_hosts(
-                vec![ro.to_owned()],
-                rrid,
-                &std::collections::HashSet::from([ro.to_owned()]),
-            )
-            .await;
-
-        assert!(unserved.is_empty(), "{unserved:?}");
-        assert_eq!(s.targets().names(), vec![named.to_owned()]);
     }
 
     /// `load_template` names a pool host it skipped for a foreign lock, with

@@ -1008,6 +1008,19 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Changed
 
+- `load_template -a` and `add_host` without `-t` pick reference hosts only
+  from the report's declared test platforms. The hosts its earlier
+  installation checks name (`testing.install.checks[].refhost`) are evidence
+  only: a load no longer connects them, and they no longer change how a drawn
+  host is treated, so one under another tester's operation lock yields its
+  slot to a sibling, as a primary or a backup, like any other draw. A report
+  that declares no test platform connects no host on load. `add_host -t
+  <host>` still attaches a previous host on purpose, with its usual claim and
+  refusal rules. Loading leaves the checks as they are; with fewer hosts
+  connected, a whole-group `export` can drop the rows of the hosts no longer
+  connected, while `export -t` keeps the rows of the hosts it does not select.
+  Older releases still connect the hosts from the same report. Over MCP too;
+  the report format is unchanged.
 - Commands say when the loaded report is a minimal one, which TeReGen serves
   for an update no product composes (`install.no_targets`). `load_template`
   adds a `note:` line naming the repositories TeReGen searched, also when it
