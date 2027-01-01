@@ -919,7 +919,7 @@ mod tests {
                 "oscrc",
                 Case::GiteaApprove,
                 ResponseTemplate::new(202),
-                "could not read oscrc",
+                "could not read the OBS credentials",
             ),
         ];
         for (row, case, put, cause) in rows {

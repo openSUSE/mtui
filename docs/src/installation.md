@@ -86,10 +86,11 @@ mtui needs no external programs beyond its own binaries. The one optional tool i
 an editor: `edit FILENAME` runs `$EDITOR` (default `vim`).
 
 The QAM review workflow (`assign`/`unassign`/`approve`/`reject`/`comment`) talks
-to the OBS/IBS API **natively** — no `osc` subprocess. It reads credentials from
+to the OBS/IBS API **natively** — no `osc` subprocess. Your login and SSH
+key come from `[obs] user` and `[obs] sshkey`. One that is not set is read from
 your `oscrc`, located exactly like `osc` itself: `$OSC_CONFIG`, then
 `$XDG_CONFIG_HOME/osc/oscrc`, then `~/.oscrc`. See the `[obs]` table in
-[Configuration](configuration.md).
+[Configuration](configuration.md#obs).
 
 ## Prebuilt packages (GitHub releases)
 
@@ -193,7 +194,8 @@ so back it with a writable volume — that same volume makes the container
 read-only-rootfs friendly (add `--read-only`).
 
 Serve the MCP tools over HTTP (one process, many isolated clients). Leave out
-the `mtui.toml` mount if you have no config file:
+the `mtui.toml` mount if you have no config file, and the `oscrc` copy and mount
+if your `mtui.toml` sets `[obs] user` and `[obs] sshkey`:
 
 ```sh
 podman run -d --name mtui-mcp -p 127.0.0.1:8000:8000 \

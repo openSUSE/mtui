@@ -65,6 +65,8 @@ put_dirs = ["relative/dir", "", "/srv/ok"]
 
 [obs]
 api_url = "obs"
+user = ""
+sshkey = "  "
 request_timeout = 0
 write_timeout = 0
 

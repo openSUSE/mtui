@@ -93,6 +93,8 @@ put_dirs = ["/srv/a/put1", "/srv/a/put2"]
 
 [obs]
 api_url = "https://obs.a.example.com"
+user = "obs-a"
+sshkey = "/srv/a/id_a"
 request_timeout = 30
 write_timeout = 31
 

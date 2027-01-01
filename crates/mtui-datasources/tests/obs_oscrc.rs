@@ -14,6 +14,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use mtui_config::Config;
+use mtui_datasources::obs::ObsError;
 use mtui_datasources::obs::oscrc::{self, ObsCredentials};
 use serial_test::serial;
 use tempfile::TempDir;
@@ -118,8 +120,16 @@ fn write_oscrc(guard: &EnvGuard, dir: &Path, body: &str, keyfile: Option<&Path>)
     path
 }
 
-fn read() -> Result<ObsCredentials, mtui_datasources::obs::ObsError> {
-    oscrc::read_credentials(API)
+fn read() -> Result<ObsCredentials, ObsError> {
+    oscrc::read_credentials(&Config::default())
+}
+
+/// A config for [`API`] with `[obs] user` and `[obs] sshkey` as given.
+fn own(user: Option<&str>, sshkey: Option<&str>) -> Config {
+    let mut config = Config::default();
+    config.obs_user = user.map(str::to_owned);
+    config.obs_sshkey = sshkey.map(str::to_owned);
+    config
 }
 
 #[test]
@@ -141,7 +151,7 @@ fn reads_user_and_sshkey() {
     assert_eq!(creds.user, "bob");
     assert_eq!(creds.sshkey_path, Some(key));
     assert_eq!(creds.apiurl, API);
-    assert_eq!(creds.source, conf.display().to_string());
+    assert_eq!(creds.source, Some(conf.display().to_string()));
 }
 
 #[test]
@@ -364,7 +374,11 @@ fn read_user_needs_no_signing_key() {
         format!("[{API}]\nuser = bob\nsshkey = {}\n", absent.display()),
     ] {
         write_oscrc(&guard, dir.path(), &body, None);
-        assert_eq!(oscrc::read_user(API).unwrap(), "bob", "{body}");
+        assert_eq!(
+            oscrc::read_user(&Config::default()).unwrap(),
+            "bob",
+            "{body}"
+        );
         assert!(read().is_err(), "signing still needs a usable key: {body}");
     }
 }
@@ -386,7 +400,7 @@ fn read_user_faults_are_told_apart() {
         if let Some(body) = &body {
             write_oscrc(&guard, dir.path(), body, None);
         }
-        faults.push(oscrc::read_user(API).unwrap_err().fault());
+        faults.push(oscrc::read_user(&Config::default()).unwrap_err().fault());
     }
     assert_eq!(
         faults,
@@ -404,8 +418,6 @@ fn read_user_faults_are_told_apart() {
 #[test]
 #[serial(osc_config_env)]
 fn missing_and_broken_credentials_are_distinct_variants() {
-    use mtui_datasources::obs::ObsError;
-
     let guard = EnvGuard::new();
     let dir = TempDir::new().unwrap();
     guard.set_osc_config(&dir.path().join("nope"));
@@ -544,6 +556,161 @@ fn trailing_slash_section_header_matches() {
     );
     let creds = read().unwrap();
     assert_eq!(creds.user, "bob");
+}
+
+// --- `[obs] user` / `[obs] sshkey` ---------------------------------------- //
+
+/// With both keys set no oscrc is needed; `sshkey` takes a file name, a path
+/// or a fingerprint. Mutation caught: a second reading of the value.
+#[test]
+#[serial(osc_config_env)]
+fn own_login_needs_no_oscrc() {
+    let guard = EnvGuard::new();
+    let named = guard.home.join(".ssh").join("id_own");
+    fs::create_dir_all(named.parent().unwrap()).unwrap();
+    fs::write(&named, "dummy-key").unwrap();
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("elsewhere");
+    fs::write(&path, "dummy-key").unwrap();
+
+    for (sshkey, sshkey_path, sshkey_fingerprint) in [
+        ("id_own", Some(named), None),
+        (path.to_str().unwrap(), Some(path.clone()), None),
+        ("SHA256:abc123", None, Some("SHA256:abc123".to_owned())),
+    ] {
+        assert_eq!(
+            oscrc::read_credentials(&own(Some("carol"), Some(sshkey))).unwrap(),
+            ObsCredentials {
+                apiurl: API.to_owned(),
+                user: "carol".to_owned(),
+                source: None,
+                sshkey_path,
+                sshkey_fingerprint,
+            }
+        );
+    }
+}
+
+/// With both keys set a broken, world-readable, doubled oscrc is neither read
+/// nor warned about. Mutation caught: reading the oscrc before the own keys.
+#[cfg(unix)]
+#[test]
+#[serial(osc_config_env)]
+fn own_login_ignores_a_broken_oscrc() {
+    use std::os::unix::fs::PermissionsExt;
+    let guard = EnvGuard::new();
+    for path in [guard.xdg_oscrc(), guard.home_oscrc()] {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "not = ini = at = all\n[unclosed\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    let probe = capture_logs_sync(|| assert!(read().is_err()));
+    assert!(probe.contains("multiple oscrc files"), "fixture: {probe}");
+    assert!(probe.contains("group/world"), "fixture: {probe}");
+
+    let config = own(Some("carol"), Some("SHA256:abc123"));
+    let logs = capture_logs_sync(|| {
+        assert_eq!(oscrc::read_credentials(&config).unwrap().user, "carol");
+        // The user alone settles who the login is.
+        assert_eq!(
+            oscrc::read_user(&own(Some("carol"), None)).unwrap(),
+            "carol"
+        );
+    });
+    assert_eq!(logs, "");
+}
+
+/// The key left unset comes from the oscrc, `[general]` inheritance included,
+/// and the one that is set wins over the oscrc's.
+#[test]
+#[serial(osc_config_env)]
+fn one_own_key_is_completed_from_the_oscrc() {
+    let guard = EnvGuard::new();
+    let dir = TempDir::new().unwrap();
+    let conf = write_oscrc(
+        &guard,
+        dir.path(),
+        &format!("[general]\nsshkey = SHA256:osc\n\n[{API}]\nuser = bob\n"),
+        None,
+    );
+    for (config, user, fingerprint) in [
+        (own(Some("carol"), None), "carol", "SHA256:osc"),
+        (own(None, Some("SHA256:own")), "bob", "SHA256:own"),
+        (own(None, None), "bob", "SHA256:osc"),
+    ] {
+        let creds = oscrc::read_credentials(&config).unwrap();
+        assert_eq!(creds.user, user);
+        assert_eq!(creds.sshkey_fingerprint.as_deref(), Some(fingerprint));
+        assert_eq!(creds.source, Some(conf.display().to_string()));
+    }
+
+    // `[obs] user` also stands in for a section that has none.
+    write_oscrc(
+        &guard,
+        dir.path(),
+        &format!("[{API}]\nsshkey = SHA256:osc\n"),
+        None,
+    );
+    let creds = oscrc::read_credentials(&own(Some("carol"), None)).unwrap();
+    assert_eq!(creds.user, "carol");
+}
+
+/// Every missing login names the mtui key to set first, then the oscrc's fault.
+/// Mutation caught: a hint dropped or naming a key that is already set.
+#[test]
+#[serial(osc_config_env)]
+fn a_missing_login_names_the_mtui_key_first() {
+    let no_user = format!("[{API}]\nsshkey = SHA256:abc\n");
+    let no_key = format!("[{API}]\nuser = bob\n");
+    let keyring = format!("{no_key}credentials_mgr_class = KeyringCredentialsManager\n");
+    let user = own(Some("carol"), None);
+    let key = own(None, Some("SHA256:own"));
+    let neither = own(None, None);
+    for (config, body, unset, fault) in [
+        (&neither, None, "[obs] user and sshkey", "not found"),
+        (&user, None, "[obs] sshkey", "not found"),
+        (&key, None, "[obs] user", "not found"),
+        (&neither, Some(&no_user), "[obs] user", "no 'user'"),
+        (&key, Some(&no_user), "[obs] user", "no 'user'"),
+        (&neither, Some(&no_key), "[obs] sshkey", "no 'sshkey'"),
+        (&user, Some(&no_key), "[obs] sshkey", "no 'sshkey'"),
+        (&user, Some(&keyring), "[obs] sshkey", "credentials_mgr"),
+    ] {
+        let guard = EnvGuard::new();
+        let dir = TempDir::new().unwrap();
+        guard.set_osc_config(&dir.path().join("nope"));
+        if let Some(body) = body {
+            write_oscrc(&guard, dir.path(), body, None);
+        }
+        let err = oscrc::read_credentials(config).unwrap_err();
+        let ObsError::NoCredentials(msg) = &err else {
+            panic!("{err:?}");
+        };
+        let hint = format!("set {unset} in mtui's config, or use osc's config: ");
+        assert!(msg.starts_with(&hint), "{hint}: {msg}");
+        assert!(msg.contains(fault), "{fault}: {msg}");
+    }
+}
+
+/// A key file `[obs] sshkey` names but that is not there is a broken setup,
+/// reported without the operator-local value: the error reaches MCP replies.
+#[test]
+#[serial(osc_config_env)]
+fn own_missing_key_file_is_reported_without_its_path() {
+    let guard = EnvGuard::new();
+    let dir = TempDir::new().unwrap();
+    write_oscrc(&guard, dir.path(), &format!("[{API}]\nuser = bob\n"), None);
+    let absent = dir.path().join("id_absent");
+    for user in [Some("carol"), None] {
+        for sshkey in [absent.to_str().unwrap(), "id_absent"] {
+            let err = oscrc::read_credentials(&own(user, Some(sshkey))).unwrap_err();
+            assert!(matches!(err, ObsError::Config(_)), "{err:?}");
+            let msg = err.to_string();
+            assert!(msg.contains("[obs] sshkey"), "{msg}");
+            assert!(msg.contains("does not exist"), "{msg}");
+            assert!(!msg.contains("id_absent"), "{msg}");
+        }
+    }
 }
 
 /// Read `read_credentials` under a scoped tracing subscriber, returning the

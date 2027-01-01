@@ -7,7 +7,7 @@ use mtui_datasources::sanitize_url;
 use mtui_datasources::teregen::{TokenStore, describe_age};
 
 use crate::command::{Command, Scope};
-use crate::commands::support::print_identity;
+use crate::commands::support::{print_identity, print_login_source};
 use crate::error::CommandResult;
 use crate::session::Session;
 
@@ -17,7 +17,7 @@ use crate::session::Session;
 ///
 /// [`Config::session_user`](mtui_config::Config) plus the running process's PID
 /// is the session identity used for host locking and logging — but OBS/teregen
-/// authenticate as the oscrc principal for `obs_api_url` instead, which need
+/// authenticate as the OBS login for `obs_api_url` instead, which need
 /// not match. The principal and the signing-key fingerprint print on both
 /// surfaces (a refused `assign` or `commit` is triaged against them); key and
 /// oscrc file paths, the teregen base and the token-cache age are REPL-only.
@@ -73,20 +73,11 @@ impl Whoami {
         session
             .display
             .println(&lease_line(mtui_hosts::lease::current().as_ref()));
-        match oscrc::read_credentials(&session.config.obs_api_url) {
+        match oscrc::read_credentials(&session.config) {
             Ok(creds) => {
                 print_identity(session, &creds);
                 if session.is_repl {
-                    if let Some(path) = &creds.sshkey_path {
-                        session
-                            .display
-                            .println(&format!("key path: {}", path.display()));
-                    }
-                    session.display.println(&format!(
-                        "oscrc: [{}] in {}",
-                        sanitize_url(&session.config.obs_api_url),
-                        creds.source
-                    ));
+                    print_login_source(session, &creds);
                     let base = sanitize_url(&session.config.teregen_api_v2);
                     session.display.println(&format!("teregen v2: {base}"));
                     match store {
@@ -120,9 +111,11 @@ impl Whoami {
                 // Headlessly print a fixed reason so no path can leak and
                 // nothing needs redacting after the fact.
                 if session.is_repl {
-                    session.display.println(&format!("oscrc: unreadable ({e})"));
+                    session
+                        .display
+                        .println(&format!("OBS login: unreadable ({e})"));
                 } else {
-                    session.display.println("oscrc: unreadable");
+                    session.display.println("OBS login: unreadable");
                 }
             }
         }
@@ -261,6 +254,48 @@ mod tests {
         }
     }
 
+    /// A login from mtui's own config names its keys and no oscrc at the REPL;
+    /// headlessly neither they nor the key path show, readable or not.
+    #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
+    async fn own_login_prints_its_source_only_at_the_repl() {
+        let _oscrc = NoOscrc::set();
+        let dir = tempfile::TempDir::new().unwrap();
+        let key = dir.path().join("id_own");
+        std::fs::write(&key, mtui_types::fixtures::SSH_ID_ED25519).unwrap();
+        let missing = dir.path().join("id_missing");
+        let mut outs = Vec::new();
+        for (is_repl, sshkey) in [(true, &key), (false, &key), (false, &missing)] {
+            let (mut session, buf) = empty_session();
+            session.is_repl = is_repl;
+            session.config.obs_user = Some("carol".to_owned());
+            session.config.obs_sshkey = Some(sshkey.display().to_string());
+            Whoami.call_with_store(&mut session, None).await.unwrap();
+            outs.push(buf.contents());
+        }
+        let [repl, headless, broken] = &outs[..] else {
+            unreachable!()
+        };
+        for out in [repl, headless] {
+            assert!(out.contains("principal: carol"), "{out}");
+            assert!(out.contains("signing key: SHA256:lbmsoA0y"), "{out}");
+        }
+        assert!(
+            repl.contains(&format!("key path: {}", key.display())),
+            "{repl}"
+        );
+        assert!(
+            repl.contains("mtui config: [obs] user, [obs] sshkey\n"),
+            "{repl}"
+        );
+        assert!(!repl.contains("oscrc"), "{repl}");
+        assert!(broken.contains("OBS login: unreadable\n"), "{broken}");
+        for out in [headless, broken] {
+            assert!(!out.contains("mtui config:"), "{out}");
+            assert!(!out.contains(dir.path().to_str().unwrap()), "{out}");
+        }
+    }
+
     /// An unreadable oscrc is reported, not a failure. Headlessly the
     /// reason is fixed, so no path can leak.
     #[tokio::test]
@@ -280,8 +315,10 @@ mod tests {
         let out = buf.contents();
         assert!(out.contains("User: alice, app pid: "), "output: {out}");
         assert_eq!(
-            out.lines().find(|l| l.starts_with("oscrc:")).map(str::trim),
-            Some("oscrc: unreadable"),
+            out.lines()
+                .find(|l| l.starts_with("OBS login:"))
+                .map(str::trim),
+            Some("OBS login: unreadable"),
             "headless prints the fixed reason: {out}"
         );
         assert!(!out.contains("/nonexistent"), "no raw path headless: {out}");
@@ -303,7 +340,7 @@ mod tests {
         // SAFETY: still inside that critical section.
         unsafe { std::env::remove_var("OSC_CONFIG") };
         let out = buf.contents();
-        assert!(out.contains("oscrc: unreadable"), "output: {out}");
+        assert!(out.contains("OBS login: unreadable"), "output: {out}");
         assert!(
             out.contains("/nonexistent/oscrc-for-tests"),
             "at the REPL the path shows: {out}"
@@ -499,7 +536,7 @@ mod tests {
         // SAFETY: still inside that critical section.
         unsafe { std::env::remove_var("OSC_CONFIG") };
         let out = buf.contents();
-        assert!(out.contains("oscrc: unreadable"), "output: {out}");
+        assert!(out.contains("OBS login: unreadable"), "output: {out}");
         assert!(
             !out.contains("id_missing"),
             "the missing key file must not print: {out}"
@@ -528,7 +565,7 @@ mod tests {
         // SAFETY: still inside that critical section.
         unsafe { std::env::remove_var("OSC_CONFIG") };
         let out = buf.contents();
-        assert!(out.contains("oscrc: unreadable"), "output: {out}");
+        assert!(out.contains("OBS login: unreadable"), "output: {out}");
         assert!(
             !out.contains("~/keys/id_missing"),
             "the raw sshkey value must not print: {out}"

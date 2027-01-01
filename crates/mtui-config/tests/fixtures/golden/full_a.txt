@@ -98,6 +98,12 @@ Config {
         "/srv/a/put2",
     ],
     obs_api_url: "https://obs.a.example.com",
+    obs_user: Some(
+        "obs-a",
+    ),
+    obs_sshkey: Some(
+        "/srv/a/id_a",
+    ),
     obs_request_timeout: 30,
     obs_write_timeout: 31,
     command_log_dir: None,

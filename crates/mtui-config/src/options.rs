@@ -604,12 +604,15 @@ pub(crate) struct McpSection {
 
 /// `[obs]` table — the native OBS/IBS QAM review backend.
 ///
-/// No OBS credentials live here: the oscrc is the sole credential source (see
-/// `mtui_datasources::obs::oscrc`).
+/// No secret lives here: `sshkey` names a key, it never holds one.
 ///
-/// * `api_url` must equal a section header in the user's oscrc, which is
-///   located like `osc` itself (`$OSC_CONFIG` → `$XDG_CONFIG_HOME/osc/oscrc` →
-///   `~/.oscrc`); there is no mtui-side path option.
+/// * `user` and `sshkey` win over the user's oscrc, which supplies the ones
+///   left unset (see `mtui_datasources::obs::oscrc`) and is not read when both
+///   are set.
+/// * `api_url` must equal a section header in the oscrc when that is read. It
+///   is located like `osc` itself (`$OSC_CONFIG` →
+///   `$XDG_CONFIG_HOME/osc/oscrc` → `~/.oscrc`); there is no mtui-side path
+///   option.
 /// * `request_timeout` is a **coarse** budget checked *between* a native
 ///   operation's HTTP calls, not a mid-call hard kill.
 /// * `write_timeout` is the read timeout of a single state-changing call.
@@ -617,6 +620,8 @@ pub(crate) struct McpSection {
 #[serde(default)]
 pub(crate) struct ObsSection {
     pub api_url: Option<String>,
+    pub user: Option<String>,
+    pub sshkey: Option<String>,
     pub request_timeout: Option<u64>,
     pub write_timeout: Option<u64>,
 }
@@ -724,6 +729,8 @@ impl RawConfig {
         take!(mcp, audit_log_max_bytes);
         take!(mcp, put_dirs);
         take!(obs, api_url);
+        take!(obs, user);
+        take!(obs, sshkey);
         take!(obs, request_timeout);
         take!(obs, write_timeout);
     }
@@ -1000,8 +1007,16 @@ pub struct Config {
 
     // [obs]
     /// The OBS/IBS API URL the native QAM review backend acts against; must
-    /// equal a section header in the user's oscrc. Default `https://api.suse.de`.
+    /// equal a section header in the user's oscrc when that is read. Default
+    /// `https://api.suse.de`.
     pub obs_api_url: String,
+    /// The OBS login, trimmed. `None` (the default, and a blank value) takes it
+    /// from the oscrc.
+    pub obs_user: Option<String>,
+    /// The key that signs for the OBS login, trimmed: a file name under
+    /// `~/.ssh`, a path, or an ssh-agent key's `SHA256:…` fingerprint, as in the
+    /// oscrc. `None` (the default, and a blank value) takes it from the oscrc.
+    pub obs_sshkey: Option<String>,
     /// Coarse wall-clock budget (seconds) for a whole native OBS operation,
     /// checked *between* its HTTP calls; it also bounds the retries of a
     /// timed-out review accept/decline. Default 600.
@@ -1099,6 +1114,8 @@ impl Default for Config {
             mcp_audit_log_max_bytes: 256 * 1024 * 1024,
             mcp_put_dirs: Vec::new(),
             obs_api_url: "https://api.suse.de".to_owned(),
+            obs_user: None,
+            obs_sshkey: None,
             obs_request_timeout: 600,
             obs_write_timeout: 120,
             command_log_dir: None,
@@ -1113,6 +1130,10 @@ impl Config {
     /// expanding `~` in path options.
     pub(crate) fn from_raw(raw: RawConfig) -> Self {
         let d = Config::default();
+        let non_blank = |value: String| {
+            let value = value.trim();
+            (!value.is_empty()).then(|| value.to_owned())
+        };
 
         // Per-field validation falling back to the default (logged at ERROR):
         // one invalid value never invalidates the rest of the file.
@@ -1410,6 +1431,8 @@ impl Config {
                 })
                 .unwrap_or(d.mcp_put_dirs),
             obs_api_url: validated_url!(raw.obs.api_url, "obs_api_url", d.obs_api_url),
+            obs_user: raw.obs.user.and_then(non_blank),
+            obs_sshkey: raw.obs.sshkey.and_then(non_blank),
             obs_request_timeout: validated_positive!(
                 raw.obs.request_timeout,
                 "obs_request_timeout",
@@ -1501,6 +1524,23 @@ pub(crate) mod tests {
         let c = Config::from_raw(raw);
         assert_eq!(c.obs_request_timeout, 90);
         assert_eq!(c.obs_api_url, "https://api.suse.de");
+    }
+
+    #[test]
+    fn obs_login_keys_are_trimmed_and_blank_is_unset() {
+        let login = |toml: &str| {
+            let c = Config::from_raw(toml::from_str(toml).unwrap());
+            (c.obs_user, c.obs_sshkey)
+        };
+        assert_eq!(login("[obs]\nrequest_timeout = 90\n"), (None, None));
+        assert_eq!(
+            login("[obs]\nuser = \"\"\nsshkey = \" \\t\"\n"),
+            (None, None)
+        );
+        assert_eq!(
+            login("[obs]\nuser = \" bob \"\nsshkey = \" id_ed25519 \"\n"),
+            (Some("bob".to_owned()), Some("id_ed25519".to_owned()))
+        );
     }
 
     #[test]

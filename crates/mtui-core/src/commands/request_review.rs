@@ -1087,7 +1087,8 @@ mod tests {
 
             let err = res.unwrap_err();
             assert!(
-                err.to_string().contains("could not read oscrc credentials"),
+                err.to_string()
+                    .contains("could not read the OBS credentials"),
                 "{err}"
             );
         }

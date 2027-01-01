@@ -2131,7 +2131,7 @@ mod tests {
 
         let err = res.unwrap_err();
         assert!(
-            matches!(&err, CommandError::Other(m) if m.contains("could not read oscrc credentials")),
+            matches!(&err, CommandError::Other(m) if m.contains("could not read the OBS credentials")),
             "{err:?}"
         );
     }

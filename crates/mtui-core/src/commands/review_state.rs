@@ -35,8 +35,8 @@ const HEAD_WIDTH: usize = 12;
 
 const REVIEW_STATE_MINE: MineWording = MineWording {
     only: "only {login} counts as mine",
-    remedy: "fix the oscrc or the [gitea] token, or drop --mine",
-    no_token: "fix the oscrc or set a [gitea] token, or drop --mine",
+    remedy: "set [obs] user, fix the oscrc or the [gitea] token, or drop --mine",
+    no_token: "set [obs] user, fix the oscrc or set a [gitea] token, or drop --mine",
 };
 
 /// Reads, for each update, who holds its QA review, whether that review's
@@ -123,7 +123,7 @@ impl Command for ReviewState {
                 .long("mine")
                 .action(ArgAction::SetTrue)
                 .help(
-                    "add a mine column: whether the owner is your oscrc login for [obs] \
+                    "add a mine column: whether the owner is your OBS login for [obs] \
                      api_url or, with a [gitea] token, its Gitea login",
                 ),
         )
@@ -2432,11 +2432,11 @@ mod tests {
         for (gitea, ending) in [
             (
                 None,
-                "; fix the oscrc or set a [gitea] token, or drop --mine",
+                "; set [obs] user, fix the oscrc or set a [gitea] token, or drop --mine",
             ),
             (
                 Some(Err(mtui_datasources::GiteaError::MissingToken)),
-                "; fix the oscrc or the [gitea] token, or drop --mine",
+                "; set [obs] user, fix the oscrc or the [gitea] token, or drop --mine",
             ),
         ] {
             let Err(CommandError::Other(message)) = mine_logins(

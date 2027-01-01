@@ -94,6 +94,8 @@ put_dirs = ["/srv/b/put1"]
 
 [obs]
 api_url = "https://obs.b.example.com"
+user = "obs-b"
+sshkey = "SHA256:b"
 request_timeout = 40
 write_timeout = 41
 
