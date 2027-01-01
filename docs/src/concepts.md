@@ -487,6 +487,11 @@ the reboot is the `reboot` command's: that one, and the pool claim after any
 reboot, are taken again once the host is back. When the host does not come back,
 the line names whichever of them could not be read.
 
+Before dispatch, [`reboot`](cli.md#reboot) locks every selected host and refuses
+the whole selection if another owner holds any of them. After reconnect it
+releases its temporary locks, restores existing reservations and the PI testing
+lock, and reports any lock it cannot re-take.
+
 Each lock file holds exactly one line, `timestamp:user:pid[:comment]` (Unix
 seconds, user name, numeric process id, optional free text that may contain
 colons). A pool claim's comment is `mtui pool <RRID> [<owner>]`. A missing file

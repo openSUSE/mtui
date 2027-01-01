@@ -150,7 +150,7 @@ Options:
 
 ## `reboot`
 
-Reboots reference hosts and reconnects once they are back up.
+Locks all selected hosts first; refuses the entire reboot if another owner holds one.
 
 ```text
 Usage: reboot [OPTIONS]

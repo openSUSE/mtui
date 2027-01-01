@@ -1578,21 +1578,45 @@ impl HostsGroup {
         relock_comment: &str,
         names: &std::collections::BTreeSet<String>,
     ) -> RebootReport {
-        self.reboot_where(command, relock_comment, |t| names.contains(t.hostname()))
+        self.reboot_selected_with_temporary_locks(command, relock_comment, names, &BTreeSet::new())
             .await
     }
 
+    /// Reboots named hosts. `temporary_locks` are only held through reboot
+    /// dispatch and are released after reconnect; `relock_comment` remains held.
+    pub async fn reboot_selected_with_temporary_locks(
+        &mut self,
+        command: &str,
+        relock_comment: &str,
+        names: &std::collections::BTreeSet<String>,
+        temporary_locks: &BTreeSet<String>,
+    ) -> RebootReport {
+        self.reboot_where(command, relock_comment, temporary_locks, |t| {
+            names.contains(t.hostname())
+        })
+        .await
+    }
+
     /// Snapshots this session's `/var/lock` holds for the selected hosts, so the reboot
-    /// paths can re-apply what the reboot wiped. Reads only a host with a file left on
-    /// record (see [`hold_before_reboot`]).
-    async fn snapshot_holds<S>(&mut self, select: &S) -> BTreeMap<String, HeldHolds>
+    /// paths can re-apply what the reboot wiped. Temporary operation locks need no
+    /// operation-lock snapshot; pool claims are still probed for every selected host.
+    /// Reads only a host with a file left on record (see [`hold_before_reboot`]).
+    async fn snapshot_holds<S>(
+        &mut self,
+        select: &S,
+        temporary_locks: &BTreeSet<String>,
+    ) -> BTreeMap<String, HeldHolds>
     where
         S: Fn(&Target) -> bool + Send + Sync,
     {
         self.collect_fanout("holds", select, |t| {
             boxed(async move {
                 Some(HeldHolds {
-                    op: hold_before_reboot(t, LockKind::Op).await,
+                    op: if temporary_locks.contains(t.hostname()) {
+                        Ok(None)
+                    } else {
+                        hold_before_reboot(t, LockKind::Op).await
+                    },
                     pool: hold_before_reboot(t, LockKind::Pool).await,
                 })
             })
@@ -1621,49 +1645,63 @@ impl HostsGroup {
         reconnected: &std::sync::Mutex<BTreeSet<String>>,
         held: &BTreeMap<String, HeldHolds>,
         relock_comment: &str,
+        temporary_locks: &BTreeSet<String>,
         lost: &std::sync::Mutex<Vec<LostHold>>,
     ) where
         S: Fn(&Target) -> bool + Send + Sync,
     {
         self.fanout("relock", select, |t| {
-            let (held, lost, reconnected) = (held, lost, reconnected);
             boxed(async move {
-                let Some(HeldHolds { op, pool }) = held.get(t.hostname()) else {
+                let Some(holds) = held.get(t.hostname()) else {
                     return;
                 };
                 if !reconnected.lock().unwrap().contains(t.hostname()) {
                     for (kind, hold) in [
-                        (LostHoldKind::OperationLock, op),
-                        (LostHoldKind::PoolClaim, pool),
+                        (LostHoldKind::OperationLock, &holds.op),
+                        (LostHoldKind::PoolClaim, &holds.pool),
                     ] {
                         if let Err(unread) = hold {
-                            let now = "the host did not reconnect";
-                            record_unread_hold(t, lost, kind, unread, now);
+                            record_unread_hold(t, lost, kind, unread, "the host did not reconnect");
                         }
                     }
                     return;
                 }
-                let mut cleared = None;
-                // The relock takes the same reservation, or says why not.
-                if let Err(unread) = op
-                    && unread.comment != relock_comment
-                {
-                    // Still there when the host never went down.
-                    let _ = t.settle_left_lock(LockKind::Op).await;
-                    cleared = (!t.holds_operation_lock()).then_some(unread);
+                if temporary_locks.contains(t.hostname()) {
+                    // Release only our temporary lock. A foreign lock is left
+                    // untouched; transport failures keep the local record for
+                    // cleanup retry.
+                    match t.unlock_reporting(LockKind::Op, false).await {
+                        Err(HostError::TargetLocked(_)) => t.forget_hold(LockKind::Op),
+                        Ok(()) | Err(_) => {}
+                    }
+                    // A report reservation replaces the temporary lock.
+                    if !relock_comment.is_empty() {
+                        reapply_operation_hold(t, lost, relock_comment).await;
+                    }
+                } else {
+                    let op = &holds.op;
+                    let mut cleared = None;
+                    // The relock takes the same reservation, or says why not.
+                    if let Err(unread) = op
+                        && unread.comment != relock_comment
+                    {
+                        // Still there when the host never went down.
+                        let _ = t.settle_left_lock(LockKind::Op).await;
+                        cleared = (!t.holds_operation_lock()).then_some(unread);
+                    }
+                    // A host's own hold wins over the relock comment.
+                    if let Ok(Some(comment)) = op {
+                        reapply_operation_hold(t, lost, comment).await;
+                    } else if !relock_comment.is_empty() && !t.holds_operation_lock() {
+                        reapply_operation_hold(t, lost, relock_comment).await;
+                    }
+                    // Only now is it known who holds the lock.
+                    if let Some(unread) = cleared {
+                        let now = operation_lock_now(t);
+                        record_unread_hold(t, lost, LostHoldKind::OperationLock, unread, &now);
+                    }
                 }
-                // A host's own hold wins over the relock comment.
-                if let Ok(Some(comment)) = op {
-                    reapply_operation_hold(t, lost, comment).await;
-                } else if !relock_comment.is_empty() && !t.holds_operation_lock() {
-                    reapply_operation_hold(t, lost, relock_comment).await;
-                }
-                // Only now is it known who holds the lock.
-                if let Some(unread) = cleared {
-                    let now = operation_lock_now(t);
-                    record_unread_hold(t, lost, LostHoldKind::OperationLock, unread, &now);
-                }
-                if let Ok(Some(comment)) | Err(UnreadHold { comment, .. }) = pool {
+                if let Ok(Some(comment)) | Err(UnreadHold { comment, .. }) = &holds.pool {
                     reapply_pool_hold(t, lost, comment).await;
                 }
             })
@@ -1677,6 +1715,7 @@ impl HostsGroup {
         &mut self,
         command: &str,
         relock_comment: &str,
+        temporary_locks: &BTreeSet<String>,
         select: S,
     ) -> RebootReport
     where
@@ -1697,8 +1736,13 @@ impl HostsGroup {
             return RebootReport::default();
         }
         tracing::info!(hosts = %names.join(", "), "Rebooting");
-        self.reboot_phases(select, |_host| command.to_owned(), relock_comment)
-            .await
+        self.reboot_phases(
+            select,
+            |_host| command.to_owned(),
+            relock_comment,
+            temporary_locks,
+        )
+        .await
     }
 
     /// Reboots the *transactional* hosts named in `reboot` and reconnects each.
@@ -1750,6 +1794,7 @@ impl HostsGroup {
             selected,
             |host| reboot.get(host).cloned().unwrap_or_default(),
             "",
+            &BTreeSet::new(),
         )
         .await
     }
@@ -1759,7 +1804,10 @@ impl HostsGroup {
     ///
     /// `command_for` yields each selected host's reboot command; a non-empty
     /// `relock_comment` locks the reconnected hosts that held no operation lock, with the
-    /// same loss reporting as the holds. Outcomes
+    /// same loss reporting as the holds. `temporary_locks` are cleared from the local
+    /// hold record after a successful reconnect and are not re-taken; a `relock_comment`
+    /// remains persistent. Hosts that do not reconnect keep their local record so a later
+    /// unlock can still clean up if the old lock file survived. Outcomes
     /// are collected per phase so the map is deterministic. A host that could not be sent
     /// the reboot is reported as such unless its reconnect also failed, which outranks
     /// it; a verify verdict never replaces an earlier failure.
@@ -1777,6 +1825,7 @@ impl HostsGroup {
         select: S,
         command_for: C,
         relock_comment: &str,
+        temporary_locks: &BTreeSet<String>,
     ) -> RebootReport
     where
         S: Fn(&Target) -> bool + Send + Sync,
@@ -1785,7 +1834,7 @@ impl HostsGroup {
         use std::sync::Mutex;
 
         // Snapshot this session's holds before the reboot wipes `/var/lock`.
-        let held = self.snapshot_holds(&select).await;
+        let held = self.snapshot_holds(&select, temporary_locks).await;
 
         // First, as a forced abort drops this future at any await below.
         let mut staged = Vec::new();
@@ -1958,8 +2007,15 @@ impl HostsGroup {
         // a hold that could not be re-taken lands in `lost_holds` and never fails the
         // run.
         let lost: Mutex<Vec<LostHold>> = Mutex::new(Vec::new());
-        self.reapply_holds(&select, &reconnected, &held, relock_comment, &lost)
-            .await;
+        self.reapply_holds(
+            &select,
+            &reconnected,
+            &held,
+            relock_comment,
+            temporary_locks,
+            &lost,
+        )
+        .await;
 
         RebootReport {
             outcomes: outcomes.into_inner().unwrap(),
@@ -3060,6 +3116,52 @@ mod tests {
         MockConnection::new(hostname)
             .with_default(CommandLog::new("", "ok", "", 0, 0))
             .with_changing_boot_id()
+    }
+
+    #[tokio::test]
+    async fn temporary_lock_is_cleared_after_successful_reconnect_without_foreign_lock() {
+        let conn = rebooted_mock("h1").with_fire_and_forget_wipe(TARGET_LOCK_PATH);
+        let mut target =
+            Target::with_connection("h1", TargetState::Enabled, Box::new(conn.clone()));
+        target.lock("").await.expect("temporary lock acquired");
+        let mut g = HostsGroup::new(vec![target], false);
+        let selected = hosts(&["h1"]);
+
+        let report = g
+            .reboot_selected_with_temporary_locks("systemctl reboot", "", &selected, &selected)
+            .await;
+
+        assert!(report.outcomes["h1"].is_ok());
+        assert!(
+            !g.get("h1").unwrap().holds_operation_lock(),
+            "successful reconnect must clear the temporary local hold"
+        );
+        assert!(conn.file_contents(TARGET_LOCK_PATH).is_none());
+    }
+
+    #[tokio::test]
+    async fn temporary_operation_lock_does_not_prevent_pool_claim_restoration() {
+        let conn = rebooted_mock("h1")
+            .with_fire_and_forget_wipe(TARGET_LOCK_PATH)
+            .with_fire_and_forget_wipe(POOL_LOCK_PATH);
+        let mut target =
+            Target::with_connection("h1", TargetState::Enabled, Box::new(conn.clone()));
+        target.lock("").await.expect("temporary operation lock");
+        target.set_rrid(POOL_RRID);
+        assert!(target.pool_claim(POOL_COMMENT).await.expect("pool claim"));
+
+        let mut g = HostsGroup::new(vec![target], false);
+        let selected = hosts(&["h1"]);
+        let report = g
+            .reboot_selected_with_temporary_locks("systemctl reboot", "", &selected, &selected)
+            .await;
+
+        assert!(report.outcomes["h1"].is_ok());
+        assert!(!g.get("h1").unwrap().holds_operation_lock());
+        assert_eq!(
+            comment_at(&conn, POOL_LOCK_PATH).as_deref(),
+            Some(POOL_COMMENT)
+        );
     }
 
     #[tokio::test]
@@ -5311,13 +5413,44 @@ mod tests {
 
         assert!(report.outcomes["h1"].is_ok());
         assert_eq!(report.lost_holds.len(), 1);
-        let line = report.lost_holds[0].describe();
+        let description = report.lost_holds[0].describe();
         assert!(
-            line.starts_with("h1: re-take of the operation lock (PI testing) failed; ")
-                && line.contains("alice"),
-            "{line}"
+            description.starts_with("h1: re-take of the operation lock (PI testing) failed; ")
+                && description.contains("alice")
+                && !description.contains("may be unlocked"),
+            "{description}"
         );
         assert_files(&m1, Some("busy"), None);
+        assert_records(&g, "h1", None, None);
+    }
+
+    #[tokio::test]
+    async fn a_temporary_lock_taken_over_during_reboot_is_not_overwritten_by_pi_relock() {
+        let m1 = rebooted_mock("h1")
+            .with_fire_and_forget_plant(TARGET_LOCK_PATH, ALICE_OP_LINE.as_bytes().to_vec());
+        let target = holding(&m1, "h1", Some(""), None).await;
+        let mut g = HostsGroup::new(vec![target], false);
+        let selected = hosts(&["h1"]);
+
+        let report = g
+            .reboot_selected_with_temporary_locks(
+                "systemctl reboot",
+                "PI testing",
+                &selected,
+                &selected,
+            )
+            .await;
+
+        assert!(report.outcomes["h1"].is_ok());
+        assert_eq!(report.lost_holds.len(), 1);
+        let description = report.lost_holds[0].describe();
+        assert!(
+            description.starts_with("h1: re-take of the operation lock (PI testing) failed; ")
+                && description.contains("alice")
+                && !description.contains("may be unlocked"),
+            "{description}"
+        );
+        assert_eq!(m1.file_contents(TARGET_LOCK_PATH), line(ALICE_OP_LINE));
         assert_records(&g, "h1", None, None);
     }
 
