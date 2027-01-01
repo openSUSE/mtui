@@ -8275,6 +8275,360 @@ mod tests {
         }
     }
 
+    // --- installation checks persisted across loads ------------------------
+
+    /// TeReGen's copy of one report and its version: each `GET` serves it, each
+    /// `PUT` naming its etag replaces it.
+    #[derive(Clone)]
+    struct StoredReport(Arc<std::sync::Mutex<(Vec<u8>, u32)>>);
+
+    impl wiremock::Respond for StoredReport {
+        fn respond(&self, request: &wiremock::Request) -> wiremock::ResponseTemplate {
+            let mut stored = self.0.lock().unwrap();
+            let (body, version) = &mut *stored;
+            let mut status = 200;
+            if request.method == wiremock::http::Method::PUT {
+                let if_match = request.headers.get("if-match");
+                if if_match.and_then(|v| v.to_str().ok()) != Some(&format!("\"v{version}\"")) {
+                    return wiremock::ResponseTemplate::new(412);
+                }
+                body.clone_from(&request.body);
+                *version += 1;
+                status = 202;
+            }
+            wiremock::ResponseTemplate::new(status)
+                .set_body_bytes(body.clone())
+                .insert_header("etag", format!("\"v{version}\"").as_str())
+        }
+    }
+
+    impl StoredReport {
+        fn json(&self) -> serde_json::Value {
+            serde_json::from_slice(&self.0.lock().unwrap().0).unwrap()
+        }
+
+        fn version(&self) -> u32 {
+            self.0.lock().unwrap().1
+        }
+
+        /// `testing.install.checks`, each with its `refhost`, in stored order.
+        fn checks(&self) -> Vec<(String, serde_json::Value)> {
+            self.json()["testing"]["install"]["checks"]
+                .as_array()
+                .expect("checks")
+                .iter()
+                .map(|c| (c["refhost"].as_str().unwrap().to_owned(), c.clone()))
+                .collect()
+        }
+    }
+
+    /// A TeReGen storing `rrid`'s report, asking for the one slot of
+    /// [`sles15_tp`]`(5)`, with a tester's installation summary and `checks`.
+    async fn storing_teregen(
+        rrid: &str,
+        checks: Vec<serde_json::Value>,
+    ) -> (wiremock::MockServer, StoredReport) {
+        use crate::commands::testkit::teregen::{document_json, mount_auth_success, mount_schema};
+        use wiremock::matchers::path;
+
+        let mut doc: serde_json::Value =
+            serde_json::from_str(&document_json(rrid, "maintenance")).unwrap();
+        doc["install"]["test_platforms"] = serde_json::json!([{
+            "base": {"class": "sles", "major": "15", "minor": "SP5"},
+            "archs": ["x86_64"],
+        }]);
+        doc["testing"]["install"] = serde_json::json!({
+            "verdict": "PASSED", "comment": "the tester's summary", "checks": checks,
+        });
+        let stored = StoredReport(Arc::new(std::sync::Mutex::new((
+            serde_json::to_vec(&doc).unwrap(),
+            1,
+        ))));
+
+        let server = wiremock::MockServer::start().await;
+        mount_schema(&server).await;
+        mount_auth_success(&server).await;
+        wiremock::Mock::given(path(format!("/reports/{rrid}")))
+            .respond_with(stored.clone())
+            .mount(&server)
+            .await;
+        (server, stored)
+    }
+
+    fn sorted(names: impl IntoIterator<Item = String>) -> Vec<String> {
+        let mut names: Vec<String> = names.into_iter().collect();
+        names.sort();
+        names
+    }
+
+    /// A fresh session that loaded a [`storing_teregen`] report through
+    /// `load_template -a`, over three hosts of its slot.
+    struct Loaded {
+        s: Session,
+        buf: crate::commands::testkit::Buffer,
+        conns: [(String, MockConnection); 3],
+        _dirs: Vec<tempfile::TempDir>,
+        _servers: Vec<wiremock::MockServer>,
+    }
+
+    /// What a [`Loaded`] session did to its hosts, as sorted host lists.
+    #[derive(Debug, PartialEq)]
+    struct HostUse {
+        attached: Vec<String>,
+        contacted: Vec<String>,
+        claimed: Vec<String>,
+        held: Vec<String>,
+        pool_locked: Vec<String>,
+    }
+
+    impl HostUse {
+        fn only(hosts: &[&str]) -> Self {
+            let list = sorted(hosts.iter().map(|h| (*h).to_owned()));
+            Self {
+                attached: list.clone(),
+                contacted: list.clone(),
+                claimed: list.clone(),
+                held: list.clone(),
+                pool_locked: list,
+            }
+        }
+    }
+
+    impl Loaded {
+        /// `hosts` are arbitrated process-wide, so each test names its own and
+        /// runs under `serial(global_arbiter)`.
+        async fn new(
+            rrid: &str,
+            teregen: &wiremock::MockServer,
+            hosts: [&str; 3],
+            draw: ShuffleFn,
+        ) -> Self {
+            use crate::commands::testkit::{Buffer, matches, product_host};
+            use crate::display::{ColorMode, CommandPromptDisplay};
+
+            let conns = hosts.map(|h| (h.to_owned(), product_host(h, "SLES", "15", "5", false)));
+            let (mut s, dirs, servers) = autoconnecting_load_with(rrid, |_| {}, &conns).await;
+            std::fs::write(&s.config.refhosts_path, sles15_refhosts_yml(&hosts, 5)).unwrap();
+            s.config.teregen_api_v2 = teregen.uri();
+            s.config.lock_wait = 0;
+            s.config.lock_wait_poll = 0;
+            s.shuffle = draw;
+            let buf = Buffer::new();
+            s.display = CommandPromptDisplay::with_sink(Box::new(buf.clone()), ColorMode::Never);
+
+            let load = crate::commands::LoadTemplate;
+            crate::command::Command::call(&load, &mut s, &matches(&load, &["-a", rrid]))
+                .await
+                .expect("load_template");
+
+            Self {
+                s,
+                buf,
+                conns,
+                _dirs: dirs,
+                _servers: servers,
+            }
+        }
+
+        async fn run(&mut self, command: &dyn crate::command::Command, argv: &[&str]) {
+            let args = crate::commands::testkit::matches(command, argv);
+            let result = command.call(&mut self.s, &args).await;
+            result.unwrap_or_else(|e| panic!("{}: {e:?}", command.name()));
+        }
+
+        /// The hosts of the installation checks the session ingested.
+        fn recorded(&self) -> Vec<String> {
+            sorted(self.s.metadata().base().hostnames.iter().cloned())
+        }
+
+        fn host_use(&self) -> HostUse {
+            let base = self.s.metadata().base();
+            let arbiter = base.arbiter.expect("arbiter wired");
+            let hosts = |pick: &dyn Fn(&str, &MockConnection) -> bool| {
+                sorted(
+                    self.conns
+                        .iter()
+                        .filter(|(h, c)| pick(h, c))
+                        .map(|(h, _)| h.clone()),
+                )
+            };
+            HostUse {
+                attached: sorted(self.s.targets().names()),
+                contacted: hosts(&|_, c| !c.events().is_empty() || c.reconnect_count() > 0),
+                claimed: sorted(base.pool_claims.iter().cloned()),
+                held: hosts(&|h, _| arbiter.owner_of(h).is_some()),
+                pool_locked: hosts(&|_, c| c.file_contents(mtui_hosts::POOL_LOCK_PATH).is_some()),
+            }
+        }
+
+        async fn tear_down(mut self) {
+            let report = self.s.metadata_mut();
+            report.release_pool_claims(Duration::from_secs(5)).await;
+            report.base_mut().targets.close(None).await;
+            let left = self.host_use();
+            assert!(
+                left.claimed.is_empty() && left.held.is_empty() && left.pool_locked.is_empty(),
+                "{left:?}"
+            );
+        }
+    }
+
+    /// Four rounds of load, export and upload over one stored report, drawing
+    /// h1, h2, h3, h1, each exporting the whole group or `-t` the drawn host.
+    /// Asserts that every round attaches, contacts and claims the drawn host
+    /// alone, and returns the stored checks' hosts and the export's
+    /// `testing.install.checks` lines after each.
+    async fn export_rounds(
+        rrid: &str,
+        hosts: [&str; 3],
+        select: bool,
+    ) -> Vec<(Vec<String>, Vec<String>)> {
+        use crate::commands::testkit::teregen::teregen_v2_client;
+
+        let (teregen, stored) = storing_teregen(rrid, Vec::new()).await;
+        let draws: [(ShuffleFn, &str); 4] = [
+            (no_shuffle, hosts[0]),
+            (|c| c.rotate_left(1), hosts[1]),
+            (|c| c.rotate_left(2), hosts[2]),
+            (no_shuffle, hosts[0]),
+        ];
+        let tokens = tempfile::tempdir().unwrap();
+        let mut rounds = Vec::new();
+        for (round, (draw, drawn)) in draws.into_iter().enumerate() {
+            let before = if round == 0 {
+                Vec::new()
+            } else {
+                stored.checks()
+            };
+            let mut loaded = Loaded::new(rrid, &teregen, hosts, draw).await;
+
+            let previous = sorted(before.iter().map(|(h, _)| h.clone()));
+            assert_eq!(loaded.recorded(), previous, "round {round}: ingested");
+            assert_eq!(loaded.s.metadata().base().testplatforms.len(), 1);
+            assert_eq!(
+                loaded.host_use(),
+                HostUse::only(&[drawn]),
+                "round {round}: previous checks must select no host"
+            );
+
+            let mut package = mtui_types::package::Package::new("bash");
+            package.set_before(Some(&format!("5.1-{round}"))).unwrap();
+            package
+                .set_after(Some(&format!("5.1-{}", round + 1)))
+                .unwrap();
+            loaded
+                .s
+                .targets_mut()
+                .get_mut(drawn)
+                .expect("drawn host")
+                .set_packages(vec![package]);
+            loaded.s.metadata_mut().openqa_mut().overview = Some(Default::default());
+            let selection = ["-t", drawn];
+            let argv: &[&str] = if select { &selection } else { &[] };
+            loaded.run(&crate::commands::Export, argv).await;
+
+            let client = teregen_v2_client(&teregen, tokens.path().join("token"));
+            let base = loaded.s.metadata_mut().base_mut();
+            mtui_testreport::upload_current(base, &client, Vec::new())
+                .await
+                .expect("upload");
+            assert_eq!(stored.version(), round as u32 + 2, "round {round}: uploads");
+
+            let notes = loaded
+                .buf
+                .contents()
+                .lines()
+                .filter_map(|l| l.strip_prefix("testing.install.checks: "))
+                .map(str::to_owned)
+                .collect();
+            let after = stored.checks();
+            // A selection leaves every other host's check as it was uploaded.
+            if select {
+                for (host, check) in before.iter().filter(|(h, _)| h != drawn) {
+                    assert!(
+                        after.iter().any(|(h, c)| h == host && c == check),
+                        "round {round}: {host} changed: {after:?}"
+                    );
+                }
+            }
+            let observed = format!("5.1-{}", round + 1);
+            assert!(
+                after.iter().any(|(h, c)| h == drawn
+                    && c["after"]["bash"]
+                        .as_str()
+                        .is_some_and(|v| v.starts_with(&observed))),
+                "round {round}: {drawn} keeps an old observation: {after:?}"
+            );
+            let doc = stored.json();
+            assert_eq!(doc["testing"]["install"]["verdict"], "PASSED");
+            assert_eq!(doc["testing"]["install"]["comment"], "the tester's summary");
+            assert_eq!(
+                doc["install"]["test_platforms"].as_array().unwrap().len(),
+                1
+            );
+
+            rounds.push((after.into_iter().map(|(h, _)| h).collect(), notes));
+            loaded.tear_down().await;
+        }
+        rounds
+    }
+
+    fn round(rows: &[&str], note: Option<&str>) -> (Vec<String>, Vec<String>) {
+        (
+            rows.iter().map(|h| (*h).to_owned()).collect(),
+            note.into_iter().map(str::to_owned).collect(),
+        )
+    }
+
+    /// Whole-group export replaces the checks with the drawn host's, so each
+    /// load attaches one host and stores one check.
+    #[tokio::test]
+    #[serial_test::serial(global_arbiter, osc_config_env)]
+    async fn group_exports_across_loads_keep_one_host_and_one_check() {
+        let _oscrc = crate::commands::testkit::NoOscrc::set();
+        let [h1, h2, h3] = ["h1.group.invalid", "h2.group.invalid", "h3.group.invalid"];
+
+        let rounds = export_rounds("SUSE:Maintenance:9:1", [h1, h2, h3], false).await;
+
+        let dropped = |h: &str| format!("dropped the rows of the hosts not connected: {h}");
+        assert_eq!(
+            rounds,
+            [
+                round(&[h1], None),
+                round(&[h2], Some(&dropped(h1))),
+                round(&[h3], Some(&dropped(h2))),
+                round(&[h1], Some(&dropped(h3))),
+            ]
+        );
+    }
+
+    /// `export -t` accumulates checks across loads as evidence only: the hosts
+    /// they name are never attached, contacted or claimed on that account, and
+    /// exporting h1 again keeps one check for it.
+    #[tokio::test]
+    #[serial_test::serial(global_arbiter, osc_config_env)]
+    async fn selected_exports_across_loads_accumulate_checks_without_selecting_their_hosts() {
+        let _oscrc = crate::commands::testkit::NoOscrc::set();
+        let [h1, h2, h3] = [
+            "h1.select.invalid",
+            "h2.select.invalid",
+            "h3.select.invalid",
+        ];
+
+        let rounds = export_rounds("SUSE:Maintenance:9:2", [h1, h2, h3], true).await;
+
+        let kept = |h: &str| format!("kept the rows of the hosts not selected: {h}");
+        assert_eq!(
+            rounds,
+            [
+                round(&[h1], None),
+                round(&[h1, h2], Some(&kept(h1))),
+                round(&[h1, h2, h3], Some(&kept(&format!("{h1}, {h2}")))),
+                round(&[h1, h2, h3], Some(&kept(&format!("{h2}, {h3}")))),
+            ]
+        );
+    }
+
     /// `add_host` records the slot each host was drawn for on the report.
     #[tokio::test]
     async fn add_testplatform_hosts_records_the_slot_each_host_serves() {
