@@ -99,11 +99,34 @@ parameters — see [MCP server](mcp.md#multiple-templates-scoping-and-fan-out).
 ## Reference-host pool selection
 
 When [`add_host`](cli.md#add_host) connects hosts from a testplatform (and during
-the autoconnect that runs when a template loads), mtui connects **one** reference
+the autoconnect that can run when a template loads), mtui draws **one** reference
 host per test-target slot — a slot being a unique (product, version, arch, addons)
 combination — rather than every matching candidate. So a testplatform that
 resolves to several interchangeable hosts on the same architecture does not fan a
 command out across all of them.
+
+A load does not always connect hosts. It autoconnects only under `load_template
+-a` (or `mtui -a` without `-s`) when the QEM Dashboard lists no openQA jobs for
+the update, an install job did not pass, or it cannot be read, which also
+switches the template to the manual workflow. If it lists other jobs but no
+install job, the template stays automatic and no host is connected. `-k` never
+connects, and neither does `regenerate`'s reload or a load that only activates an
+unchanged copy.
+
+The draw is made from the report's declared test platforms
+(`install.test_platforms`) and the reference-host inventory alone. The hosts
+earlier installation checks name (`testing.install.checks[].refhost`) are a
+record of where the update was tested, not a request to connect them: they add no
+host, and a drawn host that appears there is treated like any other. A report
+with no applicable test platform, or an inventory that cannot be read, therefore
+draws nothing — those hosts are not a fallback. To work on one of them again,
+name it with `add_host -t <host>`, which applies the claim and refusal rules
+below and so may not attach it. Bare `add_host` draws from the test platforms
+only, as a load does. Older mtui releases may still connect the recorded hosts
+of the same report on load; the report format is the same for both.
+
+The one-per-slot rule is about the draw. Every host named with `add_host -t` that
+is not refused is attached, so a slot can end up with more than one host.
 
 - The host drawn for each slot is chosen **at random** among the free candidates,
   spreading load across interchangeable refhosts.
@@ -142,8 +165,9 @@ command out across all of them.
 - A pool-drawn host whose live operation lock another owner holds (another
   mtui process of yours included) is a failed draw as well, checked at the
   same point, after a stale lock is reaped: its slot moves on to a sibling,
-  and the reason reads `operation lock held by <user> since <time>`. A named
-  host is attached regardless.
+  and the reason reads `operation lock held by <user> since <time>`. A host named
+  with `add_host -t` is attached regardless; attaching it does not give it the
+  lock, so commands that need the lock still fail while the other owner holds it.
 - Under fan-out, each test-target slot draws a **distinct** free host from the
   shared pool, arbitrated in-process so two templates never collide on the same
   host. When every candidate for a slot is busy, the claim **queues** on the

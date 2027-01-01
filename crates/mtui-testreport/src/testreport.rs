@@ -54,7 +54,9 @@ pub struct TestReportBase {
     /// the `*repoparse` helpers build and
     /// [`RepoManager::run_zypper`](mtui_hosts) consumes.
     pub update_repos: HashMap<SystemProduct, String>,
-    /// Known hostnames for this report.
+    /// Hosts the installation checks named when the document was last applied.
+    ///
+    /// A record of past testing, never a request to connect or claim a host.
     pub hostnames: HashSet<String>,
     /// When non-empty, newly connected hosts are locked with this comment
     /// (set while a PI assignment is active).
