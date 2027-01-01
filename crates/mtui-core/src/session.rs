@@ -8322,6 +8322,13 @@ mod tests {
         }
     }
 
+    fn installation_check(host: &str, verdict: Option<&str>) -> serde_json::Value {
+        serde_json::json!({
+            "target": {"product": "SLES", "version": "15.5", "arch": "x86_64"},
+            "refhost": host, "verdict": verdict, "before": {}, "after": {},
+        })
+    }
+
     /// A TeReGen storing `rrid`'s report, asking for the one slot of
     /// [`sles15_tp`]`(5)`, with a tester's installation summary and `checks`.
     async fn storing_teregen(
@@ -8627,6 +8634,36 @@ mod tests {
                 round(&[h1, h2, h3], Some(&kept(&format!("{h2}, {h3}")))),
             ]
         );
+    }
+
+    /// Loading a report with unverdicted and FAILED checks selects neither
+    /// host, and without an export nothing is changed or uploaded.
+    #[tokio::test]
+    #[serial_test::serial(global_arbiter, osc_config_env)]
+    async fn loads_without_an_export_upload_nothing_and_select_no_checked_host() {
+        let _oscrc = crate::commands::testkit::NoOscrc::set();
+        let rrid = "SUSE:Maintenance:9:3";
+        let hosts = ["h1.idle.invalid", "h2.idle.invalid", "h3.idle.invalid"];
+        let checks = vec![
+            installation_check(hosts[1], None),
+            installation_check(hosts[2], Some("FAILED")),
+        ];
+        let (teregen, stored) = storing_teregen(rrid, checks).await;
+        let served = stored.json();
+
+        for load in 0..2 {
+            let loaded = Loaded::new(rrid, &teregen, hosts, no_shuffle).await;
+
+            assert_eq!(loaded.recorded(), hosts[1..], "load {load}");
+            assert_eq!(loaded.host_use(), HostUse::only(&hosts[..1]), "load {load}");
+            assert_eq!(loaded.s.document_dirty(rrid), Some(false), "load {load}");
+            loaded.tear_down().await;
+        }
+
+        assert_eq!(stored.version(), 1);
+        assert_eq!(stored.json(), served);
+        let requests = teregen.received_requests().await.unwrap();
+        assert_eq!(crate::commands::testkit::teregen::writes(&requests), 0);
     }
 
     /// `add_host` records the slot each host was drawn for on the report.
