@@ -14162,14 +14162,10 @@ mod tests {
         let host = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let mut doc: serde_json::Value =
             serde_json::from_str(&served_document(RRID_B)).expect("json");
-        doc["testing"]["install"] = serde_json::json!({
-            "verdict": null, "comment": null,
-            "checks": [{
-                "target": {"product": "n", "version": "v", "arch": "x86_64"},
-                "refhost": host.local_addr().unwrap().to_string(), "verdict": null,
-                "before": {"a": "1-1.x86_64"}, "after": {"a": "1-1.x86_64"},
-            }],
-        });
+        doc["install"]["test_platforms"] = serde_json::json!([{
+            "base": {"class": "sles", "major": "15", "minor": "SP5"},
+            "archs": ["x86_64"],
+        }]);
         let server = wiremock::MockServer::start().await;
         let answers = [
             (format!("^/reports/{RRID_B}$"), doc.to_string()),
@@ -14191,13 +14187,24 @@ mod tests {
                 .await;
         }
         let dir = tempfile::tempdir().expect("template dir");
+        // The platform's one slot, served only by the listener.
+        let inventory = dir.path().join("refhosts.yml");
+        std::fs::write(
+            &inventory,
+            format!(
+                "default:\n  - name: \"{}\"\n    arch: x86_64\n    product:\n      name: sles\n      \
+                 version:\n        major: 15\n        minor: SP5\n",
+                host.local_addr().expect("listener address")
+            ),
+        )
+        .expect("inventory written");
         let mut config = test_config();
         config.teregen_api_v2 = server.uri();
         config.qem_dashboard_api = format!("{}/api", server.uri());
         config.openqa_instance = server.uri();
         config.openqa_instance_baremetal = server.uri();
         config.refhosts_resolvers = "path".to_owned();
-        config.refhosts_path = dir.path().join("none.yml");
+        config.refhosts_path = inventory;
         config.template_dir = dir.path().to_path_buf();
         config.mcp_audit_log = Some(dir.path().join("audit.jsonl"));
         let sess = session(config);
