@@ -679,9 +679,8 @@ judges the entry's session by the claim of the same user and RRID:
 - an expired lease: `that session is gone (its pool claim's lease expired,
   last renewed <N> min ago)`;
 - no claim, or a claim of another user or RRID: `the host carries no pool
-  claim of that session (a host named by a template never does), unless that
-  session is still testing`, since the claim cannot tell a live session from
-  a dead one there;
+  claim of that session, unless that session is still testing`, since the claim
+  cannot tell a live session from a dead one there;
 - a claim without a lease (an older mtui wrote it), a lease whose age cannot
   be read, or a claim that is invalid or unreadable: `unless that session is
   still testing`, leaving the call to you.

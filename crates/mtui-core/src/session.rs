@@ -6787,8 +6787,8 @@ mod tests {
             format!(
                 "warning: {host}: history records an update of SUSE:Maintenance:2:2 by bob on \
                  {shown} UTC (pkg-a, pkg-b) with no later downgrade; it may still be applied; \
-                 the host carries no pool claim of that session (a host named by a template \
-                 never does), unless that session is still testing\n"
+                 the host carries no pool claim of that session, unless that session is still \
+                 testing\n"
             )
         );
     }
@@ -6842,8 +6842,8 @@ mod tests {
 
     const LIVE_CLAIM: &str =
         "that session's pool claim was renewed 5 min ago, so it is likely still testing";
-    const NO_CLAIM: &str = "the host carries no pool claim of that session (a host named by a \
-                            template never does), unless that session is still testing";
+    const NO_CLAIM: &str =
+        "the host carries no pool claim of that session, unless that session is still testing";
 
     /// A live lease on the update's pool claim says how long ago it was renewed.
     #[tokio::test]
@@ -7074,8 +7074,7 @@ mod tests {
                 "warning: {host}: history records a prepare for SUSE:Maintenance:2:2 by bob on \
                  {shown} UTC (pkg-a, pkg-b) with no later update, downgrade or uninstall; its \
                  packages may still be installed; the host carries no pool claim of that \
-                 session (a host named by a template never does), unless that session is still \
-                 testing\n"
+                 session, unless that session is still testing\n"
             )
         );
     }
@@ -7106,8 +7105,7 @@ mod tests {
                 "warning: {host}: history records an update of SUSE:Maintenance:2:2 by bob on \
                  {shown} UTC (pkg-a, pkg-b); a downgrade was sent by carol on {shown} UTC but \
                  none is recorded as completed; it may still be applied; the host carries no \
-                 pool claim of that session (a host named by a template never does), unless \
-                 that session is still testing\n"
+                 pool claim of that session, unless that session is still testing\n"
             )
         );
     }
@@ -7212,8 +7210,7 @@ mod tests {
         let want = format!(
             "warning: {rw}: history records an update of SUSE:Maintenance:2:2 by bob on \
              {shown} UTC (pkg-a) with no later downgrade; it may still be applied; the host \
-             carries no pool claim of that session (a host named by a template never does), \
-             unless that session is still testing"
+             carries no pool claim of that session, unless that session is still testing"
         );
         let out = buf.contents();
         assert!(out.lines().any(|l| l == want), "{out:?}");

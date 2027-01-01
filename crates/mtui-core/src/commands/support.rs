@@ -1551,8 +1551,7 @@ fn claim_clause(
     let claim = claim.filter(|c| !c.invalid)?;
     if claim.locked_by != update.user || claim.comment != update.rrid {
         return Some((
-            "the host carries no pool claim of that session (a host named by a template \
-             never does), unless that session is still testing"
+            "the host carries no pool claim of that session, unless that session is still testing"
                 .to_owned(),
             false,
         ));
@@ -2991,8 +2990,8 @@ mod tests {
                                downgrade; it may still be applied";
     const LIVE: &str = "that session's pool claim was renewed 5 min ago, so it is likely still \
                         testing";
-    const NO_CLAIM: &str = "the host carries no pool claim of that session (a host named by a \
-                            template never does), unless that session is still testing";
+    const NO_CLAIM: &str =
+        "the host carries no pool claim of that session, unless that session is still testing";
     const TESTING: &str = ", unless that session is still testing";
 
     #[test]
