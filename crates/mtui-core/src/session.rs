@@ -3651,25 +3651,26 @@ mod tests {
         server
     }
 
+    /// The only host the `path` refhosts fixture offers for SLES 15 SP5 aarch64.
+    const AARCH64_REFHOST: &str = "host-default-aarch64";
+
     /// A session set up to load `rrid` with autoconnect: TeReGen serves a
-    /// document naming `host` as its reference host, the QEM dashboard reports
-    /// no install jobs (so the auto load connects), and `host` dials `conn`.
+    /// document asking for the one testplatform slot [`AARCH64_REFHOST`]
+    /// serves, the QEM dashboard reports no install jobs (so the auto load
+    /// connects), and that host dials `conn`. A load draws it in the
+    /// process-wide arbiter, so the caller runs under `serial(global_arbiter)`
+    /// and leaves it released.
     async fn autoconnecting_load(
         rrid: &str,
-        host: &str,
         conn: MockConnection,
     ) -> (Session, Vec<tempfile::TempDir>, Vec<wiremock::MockServer>) {
         let edit = |doc: &mut serde_json::Value| {
-            doc["testing"]["install"] = serde_json::json!({
-                "verdict": null, "comment": null,
-                "checks": [{
-                    "target": {"product": "n", "version": "v", "arch": "x86_64"},
-                    "refhost": host, "verdict": null,
-                    "before": {"a": "1-1.x86_64"}, "after": {"a": "1-1.x86_64"},
-                }],
-            });
+            doc["install"]["test_platforms"] = serde_json::json!([{
+                "base": {"class": "sles", "major": "15", "minor": "5"},
+                "archs": ["aarch64"],
+            }]);
         };
-        autoconnecting_load_with(rrid, edit, &[(host.to_owned(), conn)]).await
+        autoconnecting_load_with(rrid, edit, &[(AARCH64_REFHOST.to_owned(), conn)]).await
     }
 
     /// [`autoconnecting_load`] over the document `edit` shapes, with each of
@@ -3723,11 +3724,11 @@ mod tests {
     /// A close that began after the publish may have swept the entry before
     /// its hosts connected, so the load disconnects what it attached itself.
     #[tokio::test]
+    #[serial_test::serial(global_arbiter)]
     async fn a_close_after_the_publish_disconnects_the_hosts_the_load_attached() {
         let rrid = "SUSE:Maintenance:1:1";
-        let conn = reference_host("ltss.invalid");
-        let (mut s, _dirs, _servers) =
-            autoconnecting_load(rrid, "ltss.invalid", conn.clone()).await;
+        let conn = reference_host(AARCH64_REFHOST);
+        let (mut s, _dirs, _servers) = autoconnecting_load(rrid, conn.clone()).await;
         s.set_load_publisher(Arc::new(TestPublisher {
             accept: true,
             closed: true,
@@ -3750,6 +3751,7 @@ mod tests {
             conn.is_closed(),
             "the host the load attached stays connected"
         );
+        assert_eq!(mtui_hosts::get_arbiter().owner_of(AARCH64_REFHOST), None);
     }
 
     /// Loads `rrid` with autoconnect over a document asking for one SLES 15 SP5
@@ -3857,13 +3859,14 @@ mod tests {
     }
 
     /// A refused publish stops the load before it dials any reference host,
-    /// so no host reaches the entry.
+    /// so no host reaches the entry. The same load draws and connects the host
+    /// once accepted ([`an_accepted_publish_runs_before_any_host_connects`]).
     #[tokio::test]
+    #[serial_test::serial(global_arbiter)]
     async fn a_refused_publish_stops_the_load_before_any_host_connects() {
         let rrid = "SUSE:Maintenance:1:1";
-        let conn = reference_host("ltss.invalid");
-        let (mut s, _dirs, _servers) =
-            autoconnecting_load(rrid, "ltss.invalid", conn.clone()).await;
+        let conn = reference_host(AARCH64_REFHOST);
+        let (mut s, _dirs, _servers) = autoconnecting_load(rrid, conn.clone()).await;
         s.set_load_publisher(Arc::new(TestPublisher::default()));
 
         let got = s
@@ -3877,22 +3880,28 @@ mod tests {
 
         assert_eq!(got, Err(LoadStopped::Closed(rrid.to_owned())));
         assert_eq!(conn.events(), [], "a host connector ran");
+        assert_eq!(mtui_hosts::get_arbiter().owner_of(AARCH64_REFHOST), None);
         s.release_active_guard();
         let entry = s
             .templates
             .handle(rrid)
             .expect("registered on this session");
-        assert!(entry.try_lock().unwrap().base().targets.is_empty());
+        let report = entry.try_lock().unwrap();
+        assert!(
+            !report.base().testplatforms.is_empty(),
+            "nothing to draw, so the stop proves nothing"
+        );
+        assert!(report.base().targets.is_empty());
     }
 
     /// An accepted publish runs before any reference host is dialled, and the
-    /// load then connects it: the fixture can show a late publish.
+    /// load then draws and connects it: the fixture can show a late publish.
     #[tokio::test]
+    #[serial_test::serial(global_arbiter)]
     async fn an_accepted_publish_runs_before_any_host_connects() {
         let rrid = "SUSE:Maintenance:1:1";
-        let conn = reference_host("ltss.invalid");
-        let (mut s, _dirs, _servers) =
-            autoconnecting_load(rrid, "ltss.invalid", conn.clone()).await;
+        let conn = reference_host(AARCH64_REFHOST);
+        let (mut s, _dirs, _servers) = autoconnecting_load(rrid, conn.clone()).await;
         let publisher = Arc::new(TestPublisher {
             accept: true,
             watch: Some(conn.clone()),
@@ -3919,20 +3928,24 @@ mod tests {
             .collect();
         assert_eq!(seen, [0], "published after a host connected");
         assert!(!conn.events().is_empty(), "the load never dialled its host");
-        assert_eq!(s.targets().names(), ["ltss.invalid"]);
+        assert_eq!(s.targets().names(), [AARCH64_REFHOST]);
+        assert!(s.metadata().base().pool_claims.contains(AARCH64_REFHOST));
+        s.metadata_mut()
+            .release_pool_claims(Duration::from_secs(5))
+            .await;
     }
 
-    /// Adds an active `ObsReport` with the given reference hostnames and
-    /// testplatforms to `session`.
+    /// Adds an active `ObsReport` with previous installation checks on
+    /// `history` and the given testplatforms to `session`.
     fn seed_active_report(
         session: &mut Session,
         rrid: &str,
-        hostnames: &[&str],
+        history: &[&str],
         testplatforms: &[&str],
     ) {
         let mut report = ObsReport::new(session.config.clone());
         report.base_mut().rrid = Some(RequestReviewID::parse(rrid).unwrap());
-        for h in hostnames {
+        for h in history {
             report.base_mut().hostnames.insert((*h).to_owned());
         }
         report.base_mut().testplatforms = testplatforms.iter().map(|s| (*s).to_owned()).collect();
@@ -6320,13 +6333,14 @@ mod tests {
             || conn.file_contents(mtui_hosts::TARGET_LOCK_PATH).is_some()
     }
 
-    /// A display-capturing session over an active report naming `hostnames`
-    /// and `testplatforms`, with its own arbiter (the process-global one would
-    /// arbitrate these hosts against other tests) and a PI `lock_comment`, so
-    /// an attach writes the operation lock, and the pool claim for a pool draw.
+    /// A display-capturing session over an active report with previous
+    /// installation checks on `history` and asking for `testplatforms`, with
+    /// its own arbiter (the process-global one would arbitrate these hosts
+    /// against other tests) and a PI `lock_comment`, so an attach writes the
+    /// operation lock, and the pool claim for a pool draw.
     fn locking_session(
         config: Config,
-        hostnames: &[&str],
+        history: &[&str],
         testplatforms: &[&str],
     ) -> (Session, crate::commands::testkit::Buffer) {
         use crate::display::{ColorMode, CommandPromptDisplay};
@@ -6335,7 +6349,7 @@ mod tests {
         let display = CommandPromptDisplay::with_sink(Box::new(buf.clone()), ColorMode::Never);
         let mut s = Session::with_display(config, false, display);
         let rrid = "SUSE:Maintenance:1:1";
-        seed_active_report(&mut s, rrid, hostnames, testplatforms);
+        seed_active_report(&mut s, rrid, history, testplatforms);
         let base = s.metadata_mut().base_mut();
         base.arbiter = Some(test_arbiter());
         base.owner = Some(("reg".to_owned(), rrid.to_owned()));
@@ -6770,22 +6784,34 @@ mod tests {
         assert!(!holds_a_lock(&second_conn));
     }
 
-    /// A template's named host with no command set is refused at load time,
-    /// before any claim or lock, and the load's output says so: under
-    /// `mtui-mcp` a log line is never seen.
+    /// A [`locking_session`] whose one testplatform slot has `host` alone as
+    /// its candidate, dialling `conn`.
+    fn one_host_slot_session(
+        host: &str,
+        conn: &MockConnection,
+    ) -> (tempfile::TempDir, Session, crate::commands::testkit::Buffer) {
+        let (dir, config) = config_with_refhosts_yml(&sles15_refhosts_yml(&[host], 6));
+        let (mut s, buf) = locking_session(config, &[], &[&sles15_tp(6)]);
+        s.inject_mock_connection(host, conn.clone());
+        (dir, s, buf)
+    }
+
+    /// A drawn host with no command set is refused at load time, before any
+    /// claim or lock, and the load's output says so: under `mtui-mcp` a log
+    /// line is never seen.
     #[tokio::test]
-    async fn template_named_host_without_command_set_is_refused_on_the_display() {
+    async fn load_template_refuses_a_drawn_host_without_command_set_on_the_display() {
         use crate::commands::testkit::product_host;
 
-        let (_refhosts_dir, config) = config_with_path_refhosts();
-        let host = "ro-named.invalid";
-        let (mut s, buf) = locking_session(config, &[host], &[]);
+        let host = "ro-drawn.invalid";
         let conn = product_host(host, "SLES", "15", "6", true);
-        s.inject_mock_connection(host, conn.clone());
+        let (_refhosts_dir, mut s, buf) = one_host_slot_session(host, &conn);
 
         s.autoconnect_active("SUSE:Maintenance:1:1").await;
 
+        assert!(!conn.events().is_empty(), "the draw never reached the host");
         assert!(s.targets().is_empty());
+        assert!(s.metadata().base().pool_claims.is_empty());
         assert!(!holds_a_lock(&conn), "the refused host was locked");
         assert_eq!(
             buf.contents(),
@@ -6793,25 +6819,24 @@ mod tests {
         );
     }
 
-    /// The same session attaches and locks a host with a command set, so
-    /// [`template_named_host_without_command_set_is_refused_on_the_display`]'s
+    /// The same session attaches a drawn host with a command set and writes
+    /// its pool claim and PI lock, so
+    /// [`load_template_refuses_a_drawn_host_without_command_set_on_the_display`]'s
     /// lock check can fail.
     #[tokio::test]
-    async fn template_named_host_with_a_command_set_is_locked() {
+    async fn load_template_locks_a_drawn_host_with_a_command_set() {
         use crate::commands::testkit::product_host;
 
-        let (_refhosts_dir, config) = config_with_path_refhosts();
-        let host = "rw-named.invalid";
-        let (mut s, _buf) = locking_session(config, &[host], &[]);
+        let host = "rw-drawn.invalid";
         let conn = product_host(host, "SLES", "15", "6", false);
-        s.inject_mock_connection(host, conn.clone());
+        let (_refhosts_dir, mut s, buf) = one_host_slot_session(host, &conn);
 
         s.autoconnect_active("SUSE:Maintenance:1:1").await;
 
         assert_eq!(s.targets().names(), vec![host.to_owned()]);
-        // A template's named host takes no pool claim; the PI autolock is
-        // what an attach writes.
+        assert!(conn.file_contents(mtui_hosts::POOL_LOCK_PATH).is_some());
         assert!(conn.file_contents(mtui_hosts::TARGET_LOCK_PATH).is_some());
+        assert_eq!(buf.contents(), "");
     }
 
     const HISTORY_READ: &str = "tail -c 65536 /var/log/mtui.log 2>/dev/null";
@@ -6908,16 +6933,12 @@ mod tests {
         .with_mtime(mtui_hosts::POOL_LOCK_PATH, mtime)
     }
 
-    /// What attaching `host` over `conn` as a host the template names prints:
-    /// such a host takes no pool claim, so another session's claim does not
-    /// refuse it.
-    async fn template_host_notice(host: &str, conn: MockConnection) -> String {
+    /// What the connect loop prints attaching `host` over `conn` when the
+    /// session holds no claim on it, so it takes no pool claim and another
+    /// session's claim does not refuse it.
+    async fn unclaimed_attach_notice(host: &str, conn: MockConnection) -> String {
         let (_refhosts_dir, config) = config_with_path_refhosts();
         let (mut s, buf) = history_session(config);
-        s.metadata_mut()
-            .base_mut()
-            .hostnames
-            .insert(host.to_owned());
         s.inject_mock_connection(host, conn);
         let rrid = s.metadata().id();
         s.connect_and_add_hosts(vec![host.to_owned()], &rrid, &Default::default())
@@ -6933,28 +6954,28 @@ mod tests {
 
     /// A live lease on the update's pool claim says how long ago it was renewed.
     #[tokio::test]
-    async fn template_host_names_a_live_pool_claim_of_the_open_update() {
+    async fn unclaimed_attach_names_a_live_pool_claim_of_the_open_update() {
         let host = "hist-live.invalid";
         let (now, _) = history_now();
         let (conn, head) = bobs_update(host);
         let rrid = "SUSE:Maintenance:2:2";
         let conn = with_claim(conn, "bob", rrid, now - 7200, true, now - 300).with_host_time(now);
 
-        let out = template_host_notice(host, conn).await;
+        let out = unclaimed_attach_notice(host, conn).await;
 
         assert_eq!(out, format!("{head}; {LIVE_CLAIM}\n"));
     }
 
     /// An expired lease says the session is gone.
     #[tokio::test]
-    async fn template_host_names_an_expired_pool_claim_of_the_open_update() {
+    async fn unclaimed_attach_names_an_expired_pool_claim_of_the_open_update() {
         let host = "hist-expired.invalid";
         let (now, _) = history_now();
         let (conn, head) = bobs_update(host);
         let rrid = "SUSE:Maintenance:2:2";
         let conn = with_claim(conn, "bob", rrid, now, true, now - 10_000).with_host_time(now);
 
-        let out = template_host_notice(host, conn).await;
+        let out = unclaimed_attach_notice(host, conn).await;
 
         assert_eq!(
             out,
@@ -6968,7 +6989,7 @@ mod tests {
     /// The lease is aged by the host's clock: a day behind this machine's, a
     /// claim renewed five minutes ago by it is live.
     #[tokio::test]
-    async fn template_host_ages_a_pool_claim_by_the_host_clock() {
+    async fn unclaimed_attach_ages_a_pool_claim_by_the_host_clock() {
         let host = "hist-skew.invalid";
         let (now, _) = history_now();
         let host_now = now - 86_400;
@@ -6977,21 +6998,21 @@ mod tests {
         let conn =
             with_claim(conn, "bob", rrid, now, true, host_now - 300).with_host_time(host_now);
 
-        let out = template_host_notice(host, conn).await;
+        let out = unclaimed_attach_notice(host, conn).await;
 
         assert_eq!(out, format!("{head}; {LIVE_CLAIM}\n"));
     }
 
     /// A claim an older release wrote carries no lease, so nothing is judged.
     #[tokio::test]
-    async fn template_host_keeps_the_notice_for_an_unleased_pool_claim() {
+    async fn unclaimed_attach_keeps_the_notice_for_an_unleased_pool_claim() {
         let host = "hist-unleased.invalid";
         let (now, _) = history_now();
         let (conn, head) = bobs_update(host);
         let rrid = "SUSE:Maintenance:2:2";
         let conn = with_claim(conn, "bob", rrid, now, false, now - 300).with_host_time(now);
 
-        let out = template_host_notice(host, conn).await;
+        let out = unclaimed_attach_notice(host, conn).await;
 
         assert_eq!(
             out,
@@ -7001,14 +7022,14 @@ mod tests {
 
     /// A host clock that cannot be read leaves the lease unknown.
     #[tokio::test]
-    async fn template_host_keeps_the_notice_for_an_unknown_lease() {
+    async fn unclaimed_attach_keeps_the_notice_for_an_unknown_lease() {
         let host = "hist-unknown.invalid";
         let (now, _) = history_now();
         let (conn, head) = bobs_update(host);
         let rrid = "SUSE:Maintenance:2:2";
         let conn = with_claim(conn, "bob", rrid, now, true, now - 10_000);
 
-        let out = template_host_notice(host, conn).await;
+        let out = unclaimed_attach_notice(host, conn).await;
 
         assert_eq!(
             out,
@@ -7018,18 +7039,18 @@ mod tests {
 
     /// A host with no pool claim is stated as such.
     #[tokio::test]
-    async fn template_host_names_a_host_without_a_pool_claim() {
+    async fn unclaimed_attach_names_a_host_without_a_pool_claim() {
         let host = "hist-free.invalid";
         let (conn, head) = bobs_update(host);
 
-        let out = template_host_notice(host, conn).await;
+        let out = unclaimed_attach_notice(host, conn).await;
 
         assert_eq!(out, format!("{head}; {NO_CLAIM}\n"));
     }
 
     /// A live claim of another user or another RRID is not that session's.
     #[tokio::test]
-    async fn template_host_ignores_a_pool_claim_of_another_session() {
+    async fn unclaimed_attach_ignores_a_pool_claim_of_another_session() {
         let (now, _) = history_now();
         for (user, rrid) in [
             ("alice", "SUSE:Maintenance:2:2"),
@@ -7039,7 +7060,7 @@ mod tests {
             let (conn, head) = bobs_update(host);
             let conn = with_claim(conn, user, rrid, now, true, now - 300).with_host_time(now);
 
-            let out = template_host_notice(host, conn).await;
+            let out = unclaimed_attach_notice(host, conn).await;
 
             assert_eq!(out, format!("{head}; {NO_CLAIM}\n"), "{user} {rrid}");
         }
@@ -7102,7 +7123,7 @@ mod tests {
 
     /// Nothing open, nothing more read: no pool claim, no host clock.
     #[tokio::test]
-    async fn template_host_reads_no_claim_without_an_open_entry() {
+    async fn unclaimed_attach_reads_no_claim_without_an_open_entry() {
         let host = "hist-settled.invalid";
         let (now, _) = history_now();
         let conn = history_host(
@@ -7116,7 +7137,7 @@ mod tests {
             .with_host_time(now);
         let handle = conn.clone();
 
-        let out = template_host_notice(host, conn).await;
+        let out = unclaimed_attach_notice(host, conn).await;
 
         assert_eq!(out, "");
         assert!(
@@ -7704,23 +7725,24 @@ mod tests {
         );
     }
 
-    /// A template's named host attaches under a foreign operation lock too:
-    /// it is no pool draw, though `load_template` connects it with the draws.
+    /// A drawn host whose PI lock cannot be written still attaches, and the
+    /// load names the missing lock on one line.
     #[tokio::test]
-    async fn template_named_host_under_a_foreign_operation_lock_still_attaches() {
-        let (_refhosts_dir, config) = config_with_path_refhosts();
-        let host = "template-named-locked.invalid";
-        let (mut s, buf) = locking_session(config, &[host], &[]);
-        s.inject_mock_connection(host, locked_host(host, op_lock_line("otheruser", 99, 60)));
+    async fn load_template_names_a_drawn_host_attached_without_its_testing_lock() {
+        let host = "drawn-unwritable.invalid";
+        let path = mtui_hosts::TARGET_LOCK_PATH;
+        let conn = free_host(host).with_exclusive_write_error(path);
+        let (_refhosts_dir, mut s, buf) = one_host_slot_session(host, &conn);
 
         s.autoconnect_active("SUSE:Maintenance:1:1").await;
 
         assert_eq!(s.targets().names(), vec![host.to_owned()]);
+        assert!(s.metadata().base().pool_claims.contains(host));
         let out = buf.contents();
         assert!(!out.contains("skipped"), "{out:?}");
-        let (lead, rest) = no_testing_lock(host, "held by otheruser since ");
-        assert!(out.starts_with(&lead) && out.ends_with(&rest), "{out:?}");
-        assert_eq!(out.lines().count(), 1, "{out:?}");
+        let why = format!("sftp error on {host}: scripted exclusive-create failure: {path}");
+        let (lead, rest) = no_testing_lock(host, &why);
+        assert_eq!(out, format!("{lead}{rest}"));
     }
 
     /// The start and the end of the line for `host` attached without a confirmed
@@ -7973,6 +7995,25 @@ mod tests {
 
         assert!(t.holds_operation_lock(), "fixture: not held");
         assert_eq!(missing, None);
+    }
+
+    /// A refhosts.yml of `hosts` as SLES 15 SP`sp` x86_64: the rows
+    /// `product_host(host, "SLES", "15", sp, _)` matches, so an attach shows
+    /// no drift.
+    fn sles15_refhosts_yml(hosts: &[&str], sp: u8) -> String {
+        let mut yml = "default:\n".to_owned();
+        for host in hosts {
+            yml.push_str(&format!(
+                "  - name: {host}\n    arch: x86_64\n    product:\n      name: sles\n      \
+                 version:\n        major: 15\n        minor: SP{sp}\n"
+            ));
+        }
+        yml
+    }
+
+    /// The one testplatform slot [`sles15_refhosts_yml`] serves for `sp`.
+    fn sles15_tp(sp: u8) -> String {
+        format!("base=sles(major=15,minor=SP{sp});arch=[x86_64]")
     }
 
     /// A host the template names stays named when its testplatform draw also
@@ -8282,10 +8323,11 @@ mod tests {
         assert_eq!(refused, [odd]);
     }
 
-    /// `load_template` names a template's host whose products cannot be read,
-    /// and prints nothing for one that does not answer.
+    /// `load_template` names a drawn host whose products cannot be read,
+    /// backup siblings included, and prints nothing for one that does not
+    /// answer. The installation checks naming them change none of that.
     #[tokio::test]
-    #[serial_test::serial(osc_config_env)]
+    #[serial_test::serial(global_arbiter, osc_config_env)]
     async fn load_template_names_a_host_with_unreadable_products() {
         use crate::commands::testkit::{
             Buffer, NoOscrc, matches, product_host, unreadable_products_host,
@@ -8304,6 +8346,10 @@ mod tests {
             })
         };
         let edit = |doc: &mut serde_json::Value| {
+            doc["install"]["test_platforms"] = serde_json::json!([{
+                "base": {"class": "sles", "major": "15", "minor": "SP6"},
+                "archs": ["x86_64"],
+            }]);
             doc["testing"]["install"] = serde_json::json!({
                 "verdict": null, "comment": null, "checks": [check(bad), check(down), check(odd)],
             });
@@ -8313,9 +8359,19 @@ mod tests {
             .with_file(file, b"<product><name>x</wrong></product>");
         let hosts = [
             (bad.to_owned(), malformed),
+            (
+                down.to_owned(),
+                MockConnection::new(down).inactive().failing_reconnect(),
+            ),
             (odd.to_owned(), unreadable_products_host(odd)),
         ];
         let (mut s, _dirs, _servers) = autoconnecting_load_with(rrid, edit, &hosts).await;
+        // The three hosts as the candidates of one slot, drawn in this order.
+        std::fs::write(
+            &s.config.refhosts_path,
+            sles15_refhosts_yml(&[bad, down, odd], 6),
+        )
+        .unwrap();
         let buf = Buffer::new();
         s.display = CommandPromptDisplay::with_sink(Box::new(buf.clone()), ColorMode::Never);
 
@@ -8324,10 +8380,18 @@ mod tests {
             .await
             .unwrap();
 
+        for (host, conn) in &hosts {
+            assert!(
+                !conn.events().is_empty() || conn.reconnect_count() > 0,
+                "{host} was never tried"
+            );
+            assert_eq!(mtui_hosts::get_arbiter().owner_of(host), None, "{host}");
+        }
+        assert!(s.targets().is_empty());
+        assert!(s.metadata().base().pool_claims.is_empty());
         assert_eq!(
             s.metadata().base().hostnames,
             [bad.to_owned(), down.to_owned(), odd.to_owned()].into(),
-            "every host must have been tried"
         );
         assert_eq!(
             buf.contents(),
