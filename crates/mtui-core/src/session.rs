@@ -8311,6 +8311,13 @@ mod tests {
             self.0.lock().unwrap().1
         }
 
+        /// Replaces the copy as another tester's upload would.
+        fn replace(&self, doc: &serde_json::Value) {
+            let mut stored = self.0.lock().unwrap();
+            stored.0 = serde_json::to_vec(doc).unwrap();
+            stored.1 += 1;
+        }
+
         /// `testing.install.checks`, each with its `refhost`, in stored order.
         fn checks(&self) -> Vec<(String, serde_json::Value)> {
             self.json()["testing"]["install"]["checks"]
@@ -8664,6 +8671,52 @@ mod tests {
         assert_eq!(stored.json(), served);
         let requests = teregen.received_requests().await.unwrap();
         assert_eq!(crate::commands::testkit::teregen::writes(&requests), 0);
+    }
+
+    /// A check a `checkout` brings in leaves its host an ordinary draw for a
+    /// later bare `add_host`, which yields the slot under a foreign operation
+    /// lock; `add_host -t` still attaches and claims it there.
+    #[tokio::test]
+    #[serial_test::serial(global_arbiter, osc_config_env)]
+    async fn add_host_after_a_checkout_attaches_a_locked_checked_host_only_when_named() {
+        let _oscrc = crate::commands::testkit::NoOscrc::set();
+        let rrid = "SUSE:Maintenance:9:4";
+        let hosts = ["h1.fresh.invalid", "h2.fresh.invalid", "h3.fresh.invalid"];
+        let (teregen, stored) = storing_teregen(rrid, Vec::new()).await;
+        let mut loaded = Loaded::new(rrid, &teregen, hosts, no_shuffle).await;
+        let mut doc = stored.json();
+        doc["testing"]["install"]["checks"] =
+            serde_json::json!([installation_check(hosts[0], Some("PASSED"))]);
+        stored.replace(&doc);
+
+        loaded.run(&crate::commands::Checkout, &[]).await;
+        assert_eq!(loaded.recorded(), hosts[..1]);
+        loaded
+            .run(&crate::commands::RemoveHost, &["-t", hosts[0]])
+            .await;
+        assert!(loaded.s.targets().is_empty(), "nothing left to draw over");
+        let lock = op_lock_line("otheruser", 99, 60);
+        let h1 = loaded.conns[0]
+            .1
+            .clone()
+            .with_file(mtui_hosts::TARGET_LOCK_PATH, lock.clone());
+
+        // The review gate asks OBS, which this test does not serve.
+        let bare = ["--allow-unassigned"];
+        loaded.run(&crate::commands::AddHost, &bare).await;
+
+        assert_eq!(loaded.s.targets().names(), hosts[1..2]);
+        assert_eq!(
+            loaded.s.metadata().base().pool_claims,
+            [hosts[1].to_owned()].into()
+        );
+
+        let named = ["--allow-unassigned", "-t", hosts[0]];
+        loaded.run(&crate::commands::AddHost, &named).await;
+
+        assert_eq!(loaded.host_use(), HostUse::only(&hosts[..2]));
+        loaded.tear_down().await;
+        assert_eq!(h1.file_contents(mtui_hosts::TARGET_LOCK_PATH), Some(lock));
     }
 
     /// `add_host` records the slot each host was drawn for on the report.
